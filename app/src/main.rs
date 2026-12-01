@@ -15,6 +15,8 @@ mod preflight;
 mod parse_exports;
 mod recording;
 mod scheduler;
+#[cfg(test)]
+mod candidate_drag_tests;
 
 use crate::{
     batch::{BatchController, ProgressEvent},
@@ -2108,7 +2110,7 @@ fn bind_candidate_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
     });
     let weak = ui.as_weak();
     let state_for_drag = state.clone();
-    ui.on_drag_select_candidates(move |start_index, delta_pixels, selecting, additive| {
+    ui.on_drag_select_candidates(move |start_index, target_index, selecting, additive| {
         let Some(ui) = weak.upgrade() else { return };
         let mut state = state_for_drag.lock();
         if state.visible.is_empty() {
@@ -2116,7 +2118,7 @@ fn bind_candidate_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
         }
         let last = state.visible.len().saturating_sub(1) as i32;
         let start = start_index.clamp(0, last);
-        let target = (start + (delta_pixels / 30.0).round() as i32).clamp(0, last);
+        let target = target_index.clamp(0, last);
         let first_row = start.min(target) as usize;
         let last_row = start.max(target) as usize;
         if !additive {

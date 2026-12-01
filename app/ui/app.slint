@@ -281,7 +281,7 @@ component CandidateTable inherits Rectangle {
     in property <bool> compact;
     in property <int> tags-width-px: 160;
     in-out property <length> horizontal-offset;
-    callback drag(int, float, bool, bool);
+    callback drag(int, int, bool, bool);
     callback selection-done();
 
     min-width: 0px; min-height: 0px; preferred-width: 0px; preferred-height: 0px;
@@ -299,6 +299,8 @@ component CandidateTable inherits Rectangle {
     private property <length> row-width: root.fixed-columns-width + root.tag-column-width;
     private property <length> rows-height: root.rows.length * root.row-height;
     private property <length> max-horizontal-scroll: Math.max(0px, root.row-width - root.usable-width);
+    private property <length> row-viewport-height: Math.max(0px, candidate-list.visible-height - root.horizontal-scrollbar-space);
+    private property <length> horizontal-scrollbar-space: root.max-horizontal-scroll > 0px ? root.scrollbar-gutter : 0px;
     private property <length> max-vertical-scroll: Math.max(0px, candidate-list.viewport-height - candidate-list.visible-height);
     private property <int> first-row: Math.max(0, Math.floor(-candidate-list.viewport-y / root.row-height));
     private property <int> visible-rows: Math.max(0, Math.min(root.rows.length - root.first-row, Math.ceil(candidate-list.visible-height / root.row-height) + 1));
@@ -321,6 +323,11 @@ component CandidateTable inherits Rectangle {
         root.guided-column == 45 ? server-heading.width :
         root.guided-column == 46 ? team-heading.width : Math.min(220px, tags-heading.width);
 
+    function row-at(viewport-y: length) -> int {
+        let y = Math.clamp(viewport-y, 0px, Math.max(0px, root.row-viewport-height - 1px));
+        return Math.clamp(Math.floor((y - candidate-list.viewport-y) / root.row-height), 0, root.rows.length - 1);
+    }
+
     function reveal-guided-column() {
         if root.guided-column != 0 {
             root.horizontal-offset = Math.clamp(root.horizontal-offset,
@@ -329,6 +336,9 @@ component CandidateTable inherits Rectangle {
         }
     }
 
+    changed rows => {
+        if !drag-area.same-model { drag-area.finish(); }
+    }
     changed guided-column => { root.reveal-guided-column(); }
     changed guided-left => { root.reveal-guided-column(); }
     changed guided-width => { root.reveal-guided-column(); }
@@ -372,7 +382,10 @@ component CandidateTable inherits Rectangle {
     }
 
     // Keep focus outside the scroll content so focusing a row cannot move the viewport.
-    row-focus := FocusScope { x: 0px; y: 0px; width: 0px; height: 0px; }
+    row-focus := FocusScope {
+        x: 0px; y: 0px; width: 0px; height: 0px;
+        focus-lost(reason) => { drag-area.finish(); }
+    }
 
     candidate-list := ScrollView {
         x: 0px; y: root.row-height; width: root.width; height: Math.max(0px, root.height - root.row-height);
@@ -381,7 +394,7 @@ component CandidateTable inherits Rectangle {
         mouse-drag-pan-enabled: false;
         viewport-x <=> root.horizontal-offset;
         viewport-width: root.row-width + root.scrollbar-gutter;
-        viewport-height: Math.max(self.visible-height, root.rows-height + (root.max-horizontal-scroll > 0px ? root.scrollbar-gutter : 0px));
+        viewport-height: Math.max(self.visible-height, root.rows-height + root.horizontal-scrollbar-space);
 
         for slot in root.visible-rows : CandidateTableRow {
             x: 0px; y: self.index * root.row-height; width: root.row-width; height: root.row-height;
@@ -391,32 +404,88 @@ component CandidateTable inherits Rectangle {
             tag-column-width: root.tag-column-width;
         }
 
-        // Use one hit area so a gesture keeps its starting row when the visible row pool shifts.
-        TouchArea {
+        // Keep the pointer in viewport coordinates while rows move underneath it.
+        drag-area := TouchArea {
             x: 0px; y: 0px; width: root.row-width; height: root.rows-height;
-            property <int> start-row: 0;
-            property <bool> drag-selecting;
+            property <[CandidateRow]> drag-model;
+            property <bool> same-model: self.drag-model == root.rows;
             property <bool> dragging;
+            property <bool> active-drag: self.dragging && self.same-model;
+            property <int> start-row;
+            property <int> target-row;
+            property <bool> drag-selecting;
             property <bool> drag-additive;
+            property <length> pointer-y;
+            property <length> edge-distance:
+                self.pointer-y < 0px ? self.pointer-y : Math.max(0px, self.pointer-y - root.row-viewport-height);
 
-            pointer-event(event) => {
-                if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
-                    row-focus.focus();
-                    self.start-row = Math.floor(self.pressed-y / root.row-height);
-                    self.drag-additive = event.modifiers.control;
-                    self.drag-selecting = !self.drag-additive || !root.rows[self.start-row].selected;
-                    self.dragging = true;
-                    root.drag(self.start-row, 0, self.drag-selecting, self.drag-additive);
+            function update-target() {
+                if self.active-drag {
+                    let row = root.row-at(self.pointer-y);
+                    if row != self.target-row {
+                        self.target-row = row;
+                        root.drag(self.start-row, row, self.drag-selecting, self.drag-additive);
+                    }
                 }
-                if self.dragging && (event.kind == PointerEventKind.cancel || (event.button == PointerEventButton.left && event.kind == PointerEventKind.up)) {
+            }
+
+            function scroll-vertical(delta: length) {
+                candidate-list.viewport-y = Math.clamp(candidate-list.viewport-y + delta, -root.max-vertical-scroll, 0px);
+                self.update-target();
+            }
+
+            function finish() {
+                if self.dragging {
                     self.dragging = false;
+                    self.drag-model = [];
                     root.selection-done();
                 }
             }
-            moved => {
-                if self.dragging {
-                    root.drag(self.start-row, (self.mouse-y - self.pressed-y) / 1px, self.drag-selecting, self.drag-additive);
+
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left && root.rows.length > 0 {
+                    row-focus.focus();
+                    self.pointer-y = self.pressed-y + candidate-list.viewport-y;
+                    self.start-row = root.row-at(self.pointer-y);
+                    self.target-row = self.start-row;
+                    self.drag-additive = event.modifiers.control;
+                    self.drag-selecting = !self.drag-additive || !root.rows[self.start-row].selected;
+                    self.drag-model = root.rows;
+                    self.dragging = true;
+                    root.drag(self.start-row, self.start-row, self.drag-selecting, self.drag-additive);
                 }
+                if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                    self.pointer-y = self.mouse-y + candidate-list.viewport-y;
+                    self.update-target();
+                    self.finish();
+                }
+                if event.kind == PointerEventKind.cancel {
+                    self.finish();
+                }
+            }
+
+            moved => {
+                self.pointer-y = self.mouse-y + candidate-list.viewport-y;
+                self.update-target();
+            }
+
+            scroll-event(event) => {
+                if !self.active-drag { return reject; }
+                self.pointer-y = self.mouse-y + candidate-list.viewport-y;
+                root.horizontal-offset = Math.clamp(root.horizontal-offset + event.delta-x, -root.max-horizontal-scroll, 0px);
+                self.scroll-vertical(event.delta-y);
+                return accept;
+            }
+        }
+
+        Timer {
+            interval: 32ms;
+            running: drag-area.active-drag && (
+                (drag-area.edge-distance < 0px && candidate-list.viewport-y < 0px) ||
+                (drag-area.edge-distance > 0px && candidate-list.viewport-y > -root.max-vertical-scroll));
+            triggered => {
+                let step = Math.clamp(8px + Math.abs(drag-area.edge-distance) / 2, 12px, 36px);
+                drag-area.scroll-vertical(drag-area.edge-distance < 0px ? step : -step);
             }
         }
     }
@@ -996,7 +1065,7 @@ export component AppWindow inherits Window {
     callback refresh-parse-estimate();
     callback show-parse-estimate-details();
     callback start-batch(); callback cancel-batch(); callback load-export(); callback open-export();
-    callback refresh-filter(string, int); callback drag-select-candidates(int, float, bool, bool); callback selection-changed(); callback select-all-visible();
+    callback refresh-filter(string, int); callback drag-select-candidates(int, int, bool, bool); callback selection-changed(); callback select-all-visible();
     callback set-tag-filter(string); callback toggle-class-filter(string); callback toggle-map-filter(string); callback search-map-filters(string);
     callback toggle-server-type-filter(string); callback search-server-type-filters(string); callback set-recorded-filter(string);
     callback preview-selected(); callback launch-manual-hlae(); callback record-selected(); callback choose-setting-path(string); callback recording-settings-changed();
@@ -1308,7 +1377,7 @@ export component AppWindow inherits Window {
                 Tf2Button { width: 145px; text: "VIEW DETAILS"; enabled: root.selected-count == 1; tooltip-id: 4; tooltip-title: "VIEW DETAILS"; tooltip-body: root.selected-count != 1 ? "Select exactly one candidate for this action." : "Inspect the selected candidate’s kills, score breakdown, tags and source demo."; tooltip-footer: "Select one candidate to view its details."; clicked => { root.view-selected-details(); } }
                 Rectangle { horizontal-stretch: 1; } Tf2Body { text: root.selected-count + " SELECTED"; color: Tf2Colors.muted; }
             }
-            CandidateTable { vertical-stretch: 1; rows: root.candidate-rows; compact: root.compact; tags-width-px: root.candidate-tags-width; horizontal-offset <=> root.candidate-horizontal-offset; drag(index, delta, selecting, additive) => { root.drag-select-candidates(index, delta, selecting, additive); } selection-done => { root.selection-changed(); } }
+            CandidateTable { vertical-stretch: 1; rows: root.candidate-rows; compact: root.compact; tags-width-px: root.candidate-tags-width; horizontal-offset <=> root.candidate-horizontal-offset; drag(start, target, selecting, additive) => { root.drag-select-candidates(start, target, selecting, additive); } selection-done => { root.selection-changed(); } }
             HorizontalLayout {
                 height: 21px;
                 Tf2Body { text: root.candidate-summary; color: Tf2Colors.muted; font-size: root.compact ? 11px : 13px; wrap: word-wrap; }

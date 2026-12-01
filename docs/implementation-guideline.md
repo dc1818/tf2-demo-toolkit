@@ -150,7 +150,7 @@ A03/A04/A06/A07/A08/A09/A17 may require evidence the current export does not con
 | C04 Demo dates and season association — Missing; U/B/D | Define date provenance and timezone; distinguish filesystem dates, filename inference and verified match dates. Add optional match/scrim/season association. | Copying a file does not rewrite an asserted match date; conflicting sources shown as uncertain. External RGL lookup requires separate API/source research and approval of network behavior. |
 | C05 Server classification — Partial; B/U | Improve evidence precedence, add PUG identity and calibrated confidence; separate competition format from server/match provenance. | RGL config alone must not prove an official RGL match. Test PUGs using competitive configs, small pubs, offclasses, missing roster and warmup. |
 | C06 Manual recording category — Missing; U/D/B | Add recording-kind metadata without overloading automatic batch status; mock up category/filter presentation. | Manual takes and automatic clips distinguished; neither falsely marks the other complete; legacy status handled explicitly. |
-| C07 Selection autoscroll — Missing; U/B | Resolve pagination versus scroll interaction before coding. Preserve filtered-selection semantics and modifier behavior. | Drag beyond both edges, wheel while held, release outside, filtered hidden selections, compact layout and keyboard selection. No accidental selection of all demos. |
+| C07 Selection autoscroll — Implemented | A drag that starts on a row extends through the filtered table when the pointer passes a vertical edge or the wheel scrolls the list. The existing plain and Ctrl selection rules apply. | Software-rendered input tests cover both edges, wheel during a drag, Ctrl-started deselection, release outside the table, pointer cancellation, focus loss and same-size filtered model replacement at compact size. |
 | C08 Compact class names — Missing; U | Show selected class names using approved wrapping/elision/tooltip behavior without altering map selector. | 0/1/all classes, long names, near 900×530, no overlap or navbar movement. |
 | C09 Shortcut columns — Partial; U | Propose uniform columns that fit all shortcuts, with approved grouping and approximately eight entries per column where feasible. | No vertical clipping across approved breakpoints; every bind editable; no binding/default change; guide anchors still correct. |
 
@@ -308,11 +308,11 @@ The later V06, V07, V01 and V09 reliability checkpoints are on the separate
 **Do not merge or push to main until all work is finished and the owner gives explicit permission.**
 
 There are **42 feature requirements and 9 validation investigations**.
-**3/42 feature implementations are now present in the native pipeline (A03/A04/A16),
-with automated checks passed; 0/42 are released from this work branch.**
-Implementation is not the same as owner/native-runtime verification. The other
-39 feature rows retain their audited Missing/Partial states and are not counted
-as newly finished. V02/V03/V04 now have scoped recording-recognition and skip-status
+A03, A04 and A16 are integrated into the native analyzer, and C07 is implemented
+in Candidates. The register below records the scoped A06 and A13 work and the
+remaining verification. No roadmap features have been released from this branch.
+
+V02/V03/V04 now have scoped recording-recognition and skip-status
 repairs; V06 now also checks original recovery sources before modifying either
 profile tree. V07-P1 keeps failed finalizations pending before they can alter
 the manifest's output fields or replace the recorded index entry. V07-P2
@@ -332,6 +332,7 @@ completion count.
 | A13 shared weapon attribution | Phase 2 v1 implemented with event and item-schema fallback fixes. | [A13 validation](weapon-attribution-baseline.md#approved-v1-implementation) records the remaining metadata differences and candidate parity across the STV and POV fixtures. |
 | A16 text bookmark import and demo association | Implemented and verified through the Windows parser and analyzer. | [A16 validation](events-txt-import.md) covers selected-path identity, source precedence, stable bookmark IDs, diagnostics, and the five-demo Habib archive. |
 | A06 sticky traps | Owner approved the native per-projectile tag at two seconds of observed dwell. | [Source capability](sticky-trap-source-capability.md), [parser validation](sticky-evidence-export.md), [grouping checks](sticky-multi-bomb-validation.md), and [tag validation](sticky-trap-tag-trial.md) record evidence and the before/after sweep. Shared activation and A06 scoring remain pending. |
+| C07 Candidates selection autoscroll | Owner approved starting C07 after the table scrolling update. Implemented on the Ralph branch. | The preview, recording and filter controls still use the existing selection model. Software-rendered tests also cover keyboard activation of filtered Select All after a drag. |
 | V02/V03/V04 reliability | Owner approved reconciliation v1 and prompt revalidation on November 26. Implemented and verified in disposable Windows fixtures. | [Live verification](recording-status-validation.md#live-windows-mixed-queue-and-export-reload) covers mixed and all-recorded No, REC updates, and media relocation. [Native dialog clicks](recording-status-validation.md#native-windows-dialog-clicks) verified Cancel and mixed No. [Native replacement](recording-status-validation.md#live-windows-replacement-and-early-interruption) verified successful Yes, an early interruption, and clip folder preservation. [Reconciliation verification](recording-index-reconciliation-task.md#implementation-verification) covers stale index writes, foreign and ambiguous matches, and post-prompt file changes. Live use of the owner's library and interruptions after capture starts remain open. |
 | V06 restoration | Scoped recovery verified in live Windows batch recording after TF2 exit, Toolkit close, and forced Toolkit termination | [Profile restoration validation](profile-restore-validation.md#live-windows-forced-close-recovery) records deferred recovery while TF2 is active and original file and registry comparisons after restart. |
 | V07-P1 recovery finalization | Scoped fix implemented; broader V07 and live TF2/HLAE verification remain open | [Recovery finalization validation](recording-recovery-validation.md) covers the two regressions, preservation contract and test results. |
