@@ -55,4 +55,4 @@ In `comp`, 15 recorded teleport events and 52 spawn events had usable player obs
 | gully.dem | `064e35d8f63b6ad2cc1ec1e1b0aeb9dd273ff303e8d79e2a078d10319d6b9d60` |
 | Habib i63 first demo | `573861cf89c10b36a6f9d525a84dbcc48d1d22d89ae7e58e0db2f9d7057daf3c` |
 
-The next evidence checkpoint needs an independently selected, playable local POV and labeled ordinary and fast cases outside this nomination set. Keep remote POV displacement distinct until playable examples establish its error rate. Use the results to review thresholds and coverage before enabling a tag.
+The [held-out validation](high-velocity-held-out-validation.md) adds a playable local POV, an independent SourceTV match, and 24 clips selected before speed measurements. Keep remote POV displacement distinct until playable examples establish its error rate.
