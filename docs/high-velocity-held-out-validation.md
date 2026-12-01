@@ -31,6 +31,8 @@ The 600-unit rule used the existing corroboration requirement and a trailing pos
 
 ## Earlier-window check
 
+The [motion provenance follow-up](high-velocity-motion-provenance.md) adds a reusable probe and checks the 180 ms window on a separate playback sample.
+
 After unblinding, the same 600-unit and corroboration tests were applied at earlier endpoints while holding identity and visibility continuity through the kill. The local fast clip first gained corroboration eight ticks earlier, approximately 120 ms. Looking back up to 12 ticks, approximately 180 ms, caught that one case and flagged the same visually uncertain clip. Extending the search to 30 ticks, approximately 450 ms, added no other visually fast or ordinary flags. Both SourceTV misses remained.
 
 The next validation should freeze the earlier-window variant on a fresh sample, review SourceTV velocity continuity where only one comparison could be made, and treat inconsistent position steps separately. With three visibly fast clips, two uncertain labels and an enriched sample, these counts do not establish population precision or recall. A01 remains an offline evaluation.
