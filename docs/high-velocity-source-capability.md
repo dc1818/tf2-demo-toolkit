@@ -27,6 +27,10 @@ A nonzero velocity in reconstructed state can be old. At the Habib demo's tick 3
 - Matched raw `CTFPlayer` entity changes to the same attacker entity before the death packet. Tracked the last explicit update for each velocity component and reset raw observations on entry, leave, and removal. Counted updates within the active normalized segment. Used server ticks for elapsed time. [Packet and state export](../parser/src/bin/export_all.rs)
 - A short position span required at least three consecutive changing-position intervals of one to four ticks each, spanning six or more ticks within the preceding 12 ticks. The latest position had to be within six ticks. The exploratory playback screen excluded 11 spans containing a step over 1,800 game units per second. It nominated clips when every step in the trailing span was at least 600 units per second and net displacement was at least 80 percent of path length. These are review bins. The 17 nominations still need playback labels, and these counts do not estimate false positives or recall.
 
+## Playback follow-up
+
+The [playback and motion review](high-velocity-playback-review.md) records the 17 case labels, five native clips, and boundary controls.
+
 ## Next validation
 
 The current export supports shortlisting motion for playback. A reliable tag needs fresh per-axis evidence, a position path that agrees with it where available, and an explicit unknown state when identity, visibility, life, or timing continuity cannot be established. The normalized analyzer history does not retain per-field freshness or visibility boundaries. [Analyzer state history](../app/src/analyzer.rs)
