@@ -200,6 +200,7 @@ fn write_game_events(
     packet: &Packet<'_>,
     packet_sequence: u64,
     server_tick: Option<u32>,
+    optional_temp_entities: bool,
     out: &mut BufWriter<File>,
 ) -> Result<(), MainError> {
     let messages = match packet {
@@ -207,7 +208,12 @@ fn write_game_events(
         _ => return Ok(()),
     };
 
-    for (event_index_in_packet, message) in messages.iter().enumerate() {
+    // The opt-in adds temporary entities to raw packets without changing the
+    // event indexes used by a standard export.
+    let original_messages = messages.iter().filter(|message| {
+        !optional_temp_entities || !matches!(message, Message::TempEntities(_))
+    });
+    for (event_index_in_packet, message) in original_messages.enumerate() {
         if let Message::GameEvent(game_event) = message {
             serde_json::to_writer(
                 &mut *out,
@@ -387,7 +393,7 @@ fn consider_mode_signal(signals: &mut Vec<String>, source: &str, command: &str) 
 
 fn usage(program: &str) {
     eprintln!(
-        "Usage:\n  {program} <input.dem> <output_directory>\n\n\
+        "Usage:\n  {program} <input.dem> <output_directory> [--high-velocity]\n\n\
          Example:\n  {program} \"C:\\Demos\\match.dem\" \"C:\\Demos\\match_export\""
     );
 }
@@ -404,10 +410,14 @@ fn main() -> Result<(), MainError> {
         usage(&program);
         std::process::exit(2);
     };
-    if args.next().is_some() {
-        usage(&program);
-        std::process::exit(2);
-    }
+    let high_velocity = match (args.next().as_deref(), args.next()) {
+        (None, None) => false,
+        (Some("--high-velocity"), None) => true,
+        _ => {
+            usage(&program);
+            std::process::exit(2);
+        }
+    };
 
     let input_path = PathBuf::from(input_arg);
     let output_dir = PathBuf::from(output_arg);
@@ -439,6 +449,7 @@ fn main() -> Result<(), MainError> {
     // roster so header.nick can still be resolved to a user ID.
     let mut handler = DemoHandler::with_analyser(GameStateAnalyser::new());
     handler.handle_header(&header);
+    handler.state_handler.optional_temp_entities = high_velocity;
 
     let mut packet_stream = RawPacketStream::new(stream);
     let mut packets_out = BufWriter::new(File::create(output_dir.join("packets.ndjson"))?);
@@ -498,7 +509,7 @@ fn main() -> Result<(), MainError> {
         // A compact event stream avoids repeated scans through deeply nested raw
         // packets during highlight analysis. packets.ndjson stays authoritative
         // for later position, projectile, and airshot reconstruction.
-        write_game_events(&packet, packet_count, packet_server_tick, &mut events_out)?;
+        write_game_events(&packet, packet_count, packet_server_tick, high_velocity, &mut events_out)?;
 
         // Apply this packet to parser state so later delta-compressed packets,
         // baselines, event definitions, and string-table updates decode correctly.
@@ -540,7 +551,7 @@ fn main() -> Result<(), MainError> {
             "bookmarks": bookmarks,
         }),
     )?;
-    let manifest = json!({
+    let mut manifest = json!({
         "format": "tf-demo-parser-decoded-packet-stream",
         "format_version": 1,
         "source_demo": input_path.to_string_lossy(),
@@ -570,6 +581,9 @@ fn main() -> Result<(), MainError> {
             "keep the original .dem file as the bit-exact source archive"
         ]
     });
+    if high_velocity {
+        manifest["server_tick_interval"] = json!(match_state.interval_per_tick);
+    }
 
     let manifest_file = File::create(output_dir.join("manifest.json"))?;
     serde_json::to_writer_pretty(BufWriter::new(manifest_file), &manifest)?;

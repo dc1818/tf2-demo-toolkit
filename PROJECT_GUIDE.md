@@ -67,6 +67,13 @@ Set the TF2 executable, HLAE executable, FFmpeg executable, and recording output
 
 ## Find clips
 
+For a SourceTV recording, enable **High Velocity tags (SourceTV)** in
+**Set Options** before parsing. Search for **High Velocity** in Candidates
+to see hitscan kills with corroborated movement of at least 600 units/s at
+the shot. The option is off when you select a new demo batch. The tag is
+shown on the qualifying kill tick and adds no score points.
+[High Velocity evidence and command-line usage](docs/high-velocity.md)
+
 The **Parse Demos** page guides you through **Select demos → Set options → Parse**. Choose or drag one or more files or a folder. Folder scans include subfolders, and the selected demo list shows what will be parsed. Export location, optional item schema, and performance controls appear only after selecting demos and continuing. Each option is explained, and Back preserves your choices. Performance starts at Normal for each new demo selection. Click the step headings to navigate; Parse stays disabled until the demos and export location pass pre-flight checks, while the item schema remains optional. Time and size estimates stay in the footer. The demo lists scroll inside their boxes while the page controls remain visible. The final review shows the selected files and settings; progress and the analysis log appear after parsing starts.
 
 1. On **Parse Demos**, choose your demos or a folder, or drag them into the window.

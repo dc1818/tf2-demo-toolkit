@@ -17,6 +17,26 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, PartialEq, Serialize, Deserialize, Clone)]
 pub struct TempEntitiesMessage {
     pub events: Vec<EventInfo>,
+    /// The optional payload was skipped after the decoder failed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub decode_failed: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+#[test]
+fn export_distinguishes_a_failed_decode_from_an_empty_temp_entity_message() {
+    let legacy: TempEntitiesMessage =
+        serde_json::from_value(serde_json::json!({ "events": [] })).unwrap();
+    assert!(!legacy.decode_failed);
+    assert_eq!(serde_json::to_value(&legacy).unwrap(), serde_json::json!({ "events": [] }));
+    let failed = TempEntitiesMessage { events: Vec::new(), decode_failed: true };
+    assert_eq!(
+        serde_json::to_value(&failed).unwrap(),
+        serde_json::json!({ "events": [], "decode_failed": true }),
+    );
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -82,7 +102,7 @@ impl Parse<'_> for TempEntitiesMessage {
             });
         }
 
-        Ok(TempEntitiesMessage { events })
+        Ok(TempEntitiesMessage { events, decode_failed: false })
     }
 }
 

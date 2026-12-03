@@ -326,6 +326,7 @@ pub fn run_batch(
     output_parent: PathBuf,
     item_schema: Option<PathBuf>,
     performance_profile: PerformanceProfile,
+    high_velocity: bool,
     controller: BatchController,
     sink: ProgressSink,
 ) -> Result<PathBuf> {
@@ -414,6 +415,9 @@ pub fn run_batch(
                 let started = Instant::now();
                 let mut command = Command::new(&parser);
                 command.arg(&job.demo_path).arg(&job.export_directory);
+                if high_velocity {
+                    command.arg("--high-velocity");
+                }
                 let output = run_command(command, &controller)?;
                 if !output.status.success() {
                     bail!("parser failed for {}: {}", job.demo_path.display(), String::from_utf8_lossy(&output.stderr));
@@ -498,6 +502,7 @@ pub fn run_batch(
                     let candidates = analysis_pool.install(|| analyze_export_in_current_pool(
                         &job.export_directory,
                         item_schema,
+                        high_velocity,
                         cancellation.as_ref(),
                         governor.as_ref(),
                     ))?;

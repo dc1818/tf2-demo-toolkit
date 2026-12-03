@@ -212,6 +212,7 @@ fn humanize_weapon(value: &str) -> String {
 fn friendly_tag(value: &str) -> String {
     match value {
         "confirmed_airshot" => "confirmed airshot".into(),
+        "high_velocity" => "High Velocity".into(),
         "direct_airshot" => "direct-hit airshot".into(),
         "long_flight_airshot" => "long-flight airshot".into(),
         "high_airshot" => "high relative airshot".into(),
@@ -1089,8 +1090,14 @@ fn main() -> Result<()> {
             return tf2_mirv_director::run(PathBuf::from(session));
         }
         if command == "--analyze-export" {
-            let export = PathBuf::from(std::env::args().nth(2).context("missing export path")?);
-            analyzer::analyze_export(&export, None)?;
+            let mut args = std::env::args_os().skip(2);
+            let export = PathBuf::from(args.next().context("missing export path")?);
+            let high_velocity = match (args.next(), args.next()) {
+                (None, None) => false,
+                (Some(flag), None) if flag == "--high-velocity" => true,
+                _ => anyhow::bail!("usage: tf2-demo-toolkit --analyze-export <folder> [--high-velocity]"),
+            };
+            analyzer::analyze_export_with_options(&export, None, high_velocity)?;
             return Ok(());
         }
     }
@@ -1757,6 +1764,7 @@ fn apply_demo_selection(ui: &AppWindow, state: &Arc<Mutex<State>>, mut files: Ve
     };
     set_imported_demos(ui, &files);
     ui.set_performance_profile("Medium".into());
+    ui.set_high_velocity(false);
     if let Some(path) = tf2 { ui.set_tf2_path(path.display().to_string().into()); }
     ui.set_item_schema(schema.map(|path| path.display().to_string()).unwrap_or_default().into());
     update_batch_preflight(ui, state);
@@ -1805,6 +1813,7 @@ fn bind_batch_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
             if let Some(path) = &schema { ui.set_item_schema(path.display().to_string().into()); }
         }
         let performance_profile = PerformanceProfile::from_setting(&ui.get_performance_profile().to_string());
+        let high_velocity = ui.get_high_velocity();
         let preflight = match batch::estimate_batch_preflight(&demos, &output, performance_profile) {
             Ok(estimate) => estimate,
             Err(error) => {
@@ -1856,7 +1865,7 @@ fn bind_batch_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
             });
             let failure_sink = sink.clone();
             let result = panic::catch_unwind(AssertUnwindSafe(|| {
-                batch::run_batch(demos, output, schema, performance_profile, controller, sink)
+                batch::run_batch(demos, output, schema, performance_profile, high_velocity, controller, sink)
             }));
             let result = match result {
                 Ok(result) => result,
