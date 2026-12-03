@@ -212,6 +212,9 @@ cargo test --workspace
 
 GitHub Actions runs workspace checks and tests on Windows, Ubuntu, and macOS.
 
+The optional A01 tool generates a blind SourceTV review queue for the 550 and
+600 units/s cutoff comparison. See the [SourceTV pilot instructions](docs/high-velocity-source-tv-pilot.md).
+
 ### Release maintenance
 
 Every push to `main` runs [Downloadable releases](.github/workflows/release.yml), builds all four targets, checks the packaged executables, and publishes a uniquely versioned beta only when every platform passes. Version tags beginning with `v` and manual workflow runs use the same pipeline. Tagged releases initially remain prereleases so they can be reviewed before being marked stable.
