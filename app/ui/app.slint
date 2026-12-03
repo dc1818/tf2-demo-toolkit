@@ -943,6 +943,7 @@ export component AppWindow inherits Window {
     in-out property <string> resource-plan-text;
     in-out property <string> batch-estimate: "Choose demos and an export location to calculate pre-flight estimates.";
     in-out property <string> performance-profile: "Medium";
+    in-out property <bool> high-velocity: false;
 
     in-out property <[CandidateRow]> candidate-rows;
     in-out property <string> filter-text;
@@ -1248,7 +1249,8 @@ export component AppWindow inherits Window {
                             HorizontalLayout { height: (30px * root.guided-scale); spacing: (5px * root.guided-scale);
                                 for profile in ["Low", "Medium", "High"] : Tf2Button { height: (30px * root.guided-scale); label-font-size: (12px * root.guided-scale); text: profile == "Medium" ? "Normal" : profile; tone: root.performance-profile == profile ? Tf2Colors.blu : Tf2Colors.neutral; hover-tone: Tf2Colors.blu-hover; pressed-tone: Tf2Colors.blu-pressed; clicked => { root.performance-profile = profile; } }
                             }
-                            Tf2Body { height: (20px * root.guided-scale); text: root.performance-profile == "Low" ? "Leaves more resources for other apps." : root.performance-profile == "Medium" ? "Default for every new session." : "Uses more CPU and memory, with safeguards."; color: Tf2Colors.muted; font-size: (12px * root.guided-scale); overflow: elide; }
+                            if !root.parse-short : Tf2Body { height: (20px * root.guided-scale); text: root.performance-profile == "Low" ? "Leaves more resources for other apps." : root.performance-profile == "Medium" ? "Default for every new session." : "Uses more CPU and memory, with safeguards."; color: Tf2Colors.muted; font-size: (12px * root.guided-scale); overflow: elide; }
+                            Tf2CheckBox { height: (27px * root.guided-scale); label-font-size: (12px * root.guided-scale); text: "High Velocity tags (SourceTV)"; checked: root.high-velocity; toggled(value) => { root.high-velocity = value; } }
                             Rectangle { vertical-stretch: 1; }
                         }
                     }
@@ -1264,11 +1266,12 @@ export component AppWindow inherits Window {
                             Tf2Button { height: (28px * root.guided-scale); label-font-size: (12px * root.guided-scale); text: "Change selection"; clicked => { root.navigate-parse-step(0); } }
                         } }
                         VerticalLayout { spacing: (8px * root.guided-scale);
-                            Tf2Panel { height: (124px * root.guided-scale); VerticalLayout { padding: (6px * root.guided-scale); spacing: (4px * root.guided-scale);
+                            Tf2Panel { height: (145px * root.guided-scale); VerticalLayout { padding: (6px * root.guided-scale); spacing: (4px * root.guided-scale);
                                 Tf2Heading { height: (22px * root.guided-scale); text: "Your settings"; font-size: (16px * root.guided-scale); }
                                 Tf2Body { height: (16px * root.guided-scale); font-size: (12px * root.guided-scale); text: "Export: " + root.export-directory; overflow: elide; }
                                 Tf2Body { height: (16px * root.guided-scale); font-size: (12px * root.guided-scale); text: root.item-schema-available ? "Schema: " + root.item-schema : "Schema: optional, not supplied"; overflow: elide; }
                                 Tf2Body { height: (16px * root.guided-scale); font-size: (12px * root.guided-scale); text: "Performance: " + (root.performance-profile == "Medium" ? "Normal" : root.performance-profile); }
+                                Tf2Body { height: (16px * root.guided-scale); font-size: (12px * root.guided-scale); text: root.high-velocity ? "High Velocity tags: On (SourceTV)" : "High Velocity tags: Off"; }
                                 Tf2Button { height: (24px * root.guided-scale); label-font-size: (11px * root.guided-scale); text: "Edit options"; clicked => { root.navigate-parse-step(1); } }
                             } }
                             Tf2Panel { guide-id: 10; height: 94px * root.guided-scale; VerticalLayout { padding: (6px * root.guided-scale); spacing: (3px * root.guided-scale);

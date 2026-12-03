@@ -327,6 +327,7 @@ pub fn run_batch(
     output_parent: PathBuf,
     item_schema: Option<PathBuf>,
     performance_profile: PerformanceProfile,
+    high_velocity: bool,
     controller: BatchController,
     sink: ProgressSink,
 ) -> Result<PathBuf> {
@@ -503,6 +504,7 @@ pub fn run_batch(
                         &job.export_directory,
                         item_schema,
                         (&job.demo_path, &bookmark_imports[job.order - 1]),
+                        high_velocity,
                         cancellation.as_ref(),
                         governor.as_ref(),
                     ))?;

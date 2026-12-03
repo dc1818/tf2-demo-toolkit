@@ -1,5 +1,27 @@
 # A01 SourceTV cutoff pilot
 
+## High Velocity tags in Demo Toolkit
+
+In Parse Options, turn on **High Velocity tags (SourceTV)** before parsing.
+You can find the results by searching for **High Velocity** in the tag filter.
+The tag appears on the verified kill tick. A qualifying single-kill clip
+stays available for review even if its usual score is below the single-kill
+display threshold. The tag adds zero score points.
+
+For an existing full Toolkit export, rerun analysis with
+`TF2_Demo_Toolkit.exe --analyze-export "E:/Exports/match" --high-velocity`
+and reload the export folder. This rewrites its candidate list and summary.
+Both routes require a complete SourceTV export with decoded packets and player
+state. The option starts off for each newly selected batch.
+
+The tag uses 600 units/s as the minimum step speed in the continuous
+pre-shot window. It requires one undelayed bullet effect and one matching
+lethal hurt in the same packet. Timed origins and at least two distinct raw
+velocity agreements must corroborate the movement. It measures speed at the
+shot and leaves the cause of that speed open.
+
+## Compare cutoffs offline
+
 Generate a blind review queue for verified SourceTV kills that clear the
 550 units/s check only. The audit runs the 550 and 600 units/s checks on
 the same pre-shot movement observations. Use a public SourceTV file from

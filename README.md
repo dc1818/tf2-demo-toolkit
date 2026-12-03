@@ -212,8 +212,10 @@ cargo test --workspace
 
 GitHub Actions runs workspace checks and tests on Windows, Ubuntu, and macOS.
 
-The optional A01 tool generates a blind SourceTV review queue for the 550 and
-600 units/s cutoff comparison. See the [SourceTV pilot instructions](docs/high-velocity-source-tv-pilot.md).
+Enable **High Velocity tags (SourceTV)** in Parse Options to tag sustained
+high speed at a verified hitscan kill. The separate A01 tool generates a blind
+review queue for the 550 and 600 units/s cutoff comparison.
+[SourceTV pilot instructions](docs/high-velocity-source-tv-pilot.md)
 
 ### Release maintenance
 

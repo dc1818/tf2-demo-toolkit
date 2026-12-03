@@ -1,5 +1,7 @@
 #[path = "analyzer/arrow_saves.rs"]
 mod arrow_saves;
+#[path = "analyzer/high_velocity.rs"]
+mod high_velocity;
 #[path = "analyzer/uber_saves.rs"]
 mod uber_saves;
 #[path = "analyzer/sticky_traps.rs"]
@@ -60,6 +62,8 @@ struct EventRecord {
     demo_tick: i64,
     #[serde(default)]
     server_tick: Option<i64>,
+    #[serde(default, skip_serializing)]
+    tick_namespace: String,
     #[serde(default)]
     packet_sequence: i64,
     #[serde(default)]
@@ -153,6 +157,7 @@ struct StateEvidence {
     confirmed_kritzkrieg_boost: bool,
     confirmed_uber_drop: bool,
     enemy_medic_force_followups: Vec<Value>,
+    high_velocity: Option<high_velocity::Evidence>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -214,23 +219,29 @@ pub struct AnalysisProfile {
     pub total_seconds: f64,
 }
 
-pub fn analyze_export(export: &Path, item_schema: Option<&Path>) -> Result<Vec<Candidate>> {
+#[cfg(test)]
+fn analyze_export(export: &Path, item_schema: Option<&Path>) -> Result<Vec<Candidate>> {
+    analyze_export_with_options(export, item_schema, false)
+}
+
+pub fn analyze_export_with_options(export: &Path, item_schema: Option<&Path>, high_velocity: bool) -> Result<Vec<Candidate>> {
     let workers = std::thread::available_parallelism().map(|value| value.get()).unwrap_or(1);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .thread_name(|index| format!("tf2-analysis-{index}"))
         .build()?;
-    pool.install(|| analyze_export_internal(export, item_schema, None, workers, None, None))
+    pool.install(|| analyze_export_internal(export, item_schema, None, workers, high_velocity, None, None))
 }
 
 pub fn analyze_export_in_current_pool(
     export: &Path,
     item_schema: Option<&Path>,
     selected: (&Path, &DemoImport),
+    high_velocity: bool,
     cancelled: &AtomicBool,
     governor: &RuntimeGovernor,
 ) -> Result<Vec<Candidate>> {
-    analyze_export_internal(export, item_schema, Some(selected), rayon::current_num_threads().max(1), Some(cancelled), Some(governor))
+    analyze_export_internal(export, item_schema, Some(selected), rayon::current_num_threads().max(1), high_velocity, Some(cancelled), Some(governor))
 }
 
 fn analyze_export_internal(
@@ -238,6 +249,7 @@ fn analyze_export_internal(
     item_schema: Option<&Path>,
     selected: Option<(&Path, &DemoImport)>,
     candidate_workers: usize,
+    high_velocity: bool,
     cancelled: Option<&AtomicBool>,
     governor: Option<&RuntimeGovernor>,
 ) -> Result<Vec<Candidate>> {
@@ -284,6 +296,11 @@ fn analyze_export_internal(
     attach_event_evidence(&events, &mut deaths, &scan, cancelled, governor)?;
     profile.stage_seconds.insert("stream_state_enrichment".into(), started.elapsed().as_secs_f64());
 
+    if high_velocity {
+        let started = Instant::now();
+        high_velocity::attach(export, &manifest, &events, &mut deaths, cancelled, governor)?;
+        profile.stage_seconds.insert("high_velocity".into(), started.elapsed().as_secs_f64());
+    }
     let started = Instant::now();
     let mode = classify_mode(&header, &manifest, &events, &scan.roster_samples);
     context.mode = mode.0;
@@ -320,6 +337,7 @@ fn analyze_export_internal(
     // low-scoring singles are removed only after bookmark candidates exist.
     candidates.retain(|candidate| {
         candidate.bookmark_tick.is_some() || candidate.kill_count() != 1 || candidate.overall_score >= 25.0
+            || candidate.tags.iter().any(|tag| tag == high_velocity::TAG)
     });
     arrow_saves::append(
         export, &events, &rounds, &context, &manifest, &source_demo, &map_name,
@@ -1349,6 +1367,11 @@ fn build_candidates(
                 .filter(|tag| !tick_tag_set.contains(*tag))
                 .cloned()
                 .collect::<Vec<_>>();
+            let mut tags = scored.tags;
+            if tick_tag_set.contains(high_velocity::TAG) {
+                tags.push(high_velocity::TAG.into());
+                tags.sort();
+            }
             let mut candidate = Candidate {
                 candidate_id: format!("r{round_index}-p{attacker}-t{}", first.event_tick),
                 source_demo: source_demo.into(),
@@ -1361,7 +1384,7 @@ fn build_candidates(
                 clip_start_tick: (first.demo_tick - PRE_ROLL).max(0),
                 clip_end_tick: last.demo_tick + POST_ROLL,
                 point_of_kill_ticks: group.iter().map(|kill| kill.demo_tick).collect(),
-                tags: scored.tags,
+                tags,
                 tick_tags,
                 sequence_tags,
                 metrics: scored.metrics,
@@ -1425,6 +1448,7 @@ fn tick_tag_groups(group: &[Death]) -> Vec<TickTagGroup> {
 
 fn kill_tags(kill: &Death) -> BTreeSet<String> {
     let mut tags = BTreeSet::new();
+    if kill.state.high_velocity.is_some() { tags.insert(high_velocity::TAG.into()); }
     let weapon = canonical_projectile_weapon(&kill.weapon).to_ascii_lowercase();
     tags.extend(projectile_tags(&weapon).iter().map(|&tag| tag.to_owned()));
     if matches!(weapon.as_str(), "compound_bow" | "huntsman") { tags.insert("huntsman".into()); }
@@ -1747,7 +1771,7 @@ fn taunt_kill_name(custom: i64) -> Option<&'static str> {
 }
 
 fn death_json(death: &Death) -> Value {
-    json!({
+    let mut value = json!({
         "tick": death.demo_tick,
         "demo_tick": death.demo_tick,
         "server_tick": death.event_tick,
@@ -1800,7 +1824,11 @@ fn death_json(death: &Death) -> Value {
             "enemy_medic_force_followups":death.state.enemy_medic_force_followups,
             "projectile":death.state.projectile,
         },
-    })
+    });
+    if let Some(evidence) = &death.state.high_velocity {
+        value["state_evidence"]["high_velocity"] = json!(evidence);
+    }
+    value
 }
 
 fn bookmark_entries(value: &Value) -> Vec<(i64, String)> {
