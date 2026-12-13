@@ -1,3 +1,5 @@
+import { PanelTagRow, MotionPanel, MotionCursor, MotionData, GraphLine } from "motion.slint";
+export { PanelTagRow, MotionCursor, MotionData, PathLabel, GraphLine, TimeLabel } from "motion.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Tf2Tooltips, Tf2TooltipLayer, Tf2Colors, Tf2Panel, Tf2Heading, Tf2Label, Tf2Body, Tf2Button, Tf2Tab, Tf2LineEdit, Tf2CheckBox, Tf2Progress, Tf2ComboBox, Tf2SpinBox } from "tf2-theme.slint";
 
@@ -7,22 +9,49 @@ export { GuideFocus } from "guide-state.slint";
 import { OptionsPage } from "options.slint";
 export { Tf2Tooltips } from "tf2-theme.slint";
 
-// A complete tick (or whole-candidate) group. Keeping groups structured lets
-// the table distinguish their origin without turning every individual tag into
-// a separate visual chip.
-export struct CandidateTagGroup {
-    label: string, tags: string, width: int, highlighted: bool, has-separator: bool,
-}
-
 export struct CandidateRow {
     rank: int, score: string, kills: string, attacker: string, class-name: string, team: string,
     demo: string, map-name: string, mode: string, demo-type: string, recorded: string, ticks: string,
-    tags: string, tag-width: int, tag-groups: [CandidateTagGroup], selected: bool,
+    tags: string, tag-width: int, selected: bool,
 }
 
 export struct FilterOption {
     value: string,
     selected: bool,
+}
+
+// Follow output until the user scrolls back. Keep the whole viewport for text.
+component LiveLog inherits Rectangle {
+    min-width: 0px; min-height: 0px; preferred-width: 0px; preferred-height: 0px;
+    in property <string> text;
+    private property <bool> follow: true;
+    // Align the viewport to full lines at this font size and display scale.
+    measure := Tf2Body { visible: false; font-size: 14px; text: "A\nA\nA\nA\nA\nA\nA\nA\nA\nA"; }
+    private property <length> line-height: Math.max(1px, measure.preferred-height / 10);
+    private property <length> bottom: Math.min(0px, pane.visible-height - pane.viewport-height);
+    changed bottom => {
+        if root.follow { pane.viewport-y = root.bottom; }
+        else { pane.viewport-y = Math.clamp(pane.viewport-y, root.bottom, 0px); }
+    }
+    changed text => {
+        if root.text == "" { root.follow = true; }
+        if root.follow { pane.viewport-y = root.bottom; }
+    }
+    pane := ScrollView {
+        width: parent.width;
+        height: Math.max(1, Math.floor((parent.height - 2px) / root.line-height)) * root.line-height + 2px;
+        viewport-y: root.bottom;
+        horizontal-scrollbar-policy: always-off;
+        vertical-scrollbar-policy: as-needed;
+        viewport-width: self.visible-width;
+        viewport-height: Math.max(self.visible-height, body.preferred-height + 4px);
+        scrolled => { root.follow = self.viewport-y <= root.bottom + 2px; }
+        body := Tf2Body {
+            x: 3px; y: 2px; width: Math.max(1px, pane.visible-width - 21px);
+            height: self.preferred-height; text: root.text; wrap: char-wrap;
+            font-size: 14px; vertical-alignment: top;
+        }
+    }
 }
 
 component PagedText inherits Rectangle {
@@ -217,144 +246,525 @@ component AppHeader inherits Rectangle {
     }
 }
 
+export struct ClipBounds { start: int, end: int, view-start: int, view-end: int, before: string, after: string, duration: string }
+export struct PreviewCue {
+    tick: int, frag: bool, speed: string, hp: string, victim-label: string, victim: string,
+    weapon-label: string, weapon: string, tags: string,
+}
+export struct PreviewTimeline { selection-key: string, title: string, demo: string, cues: [PreviewCue], min-gap: int, headline: string, tags: [PanelTagRow], detail: string, score: string }
+
+component StripMark inherits Rectangle {
+    in property <string> heading;
+    in property <string> description;
+    in property <string> hint;
+    in property <int> owner-id;
+    in property <brush> tint;
+    in property <bool> boundary;
+    in property <bool> selected;
+    in property <string> tick-label;
+    in property <length> label-offset;
+    in property <length> label-width;
+    if !root.boundary : Rectangle {
+        x: root.width / 2 + Math.min(0px, root.label-offset); y: -4px;
+        width: 1px + Math.abs(root.label-offset); height: 1px; background: root.tint;
+        Rectangle { x: Math.max(0px, root.label-offset); y: -4px; width: 1px; height: 4px; background: root.tint; }
+        Rectangle { x: Math.max(0px, -root.label-offset); y: 1px; width: 1px; height: 4px; background: root.tint; }
+    }
+    if root.selected && !root.boundary : Rectangle {
+        x: label.x + 1px; y: label.y; width: label.width - 2px; height: label.height;
+        background: #594221; border-color: #a87734; border-width: 1px; border-radius: 2px;
+    }
+    label := Tf2Body {
+        visible: !root.boundary; x: root.width / 2 + root.label-offset - self.width / 2;
+        width: root.label-width; height: 16px; y: -24px;
+        color: root.tint; font-size: root.label-width < 50px ? 11px : 13px;
+        text: root.tick-label; horizontal-alignment: center;
+    }
+    label-area := TouchArea {
+        enabled: !root.boundary; x: label.x; y: label.y; width: label.width; height: 18px;
+        clicked => { Tf2Tooltips.visible = false; delay.running = false; root.activate(); }
+    }
+    callback activate();
+    width: 14px; height: 13px;
+    Rectangle { width: area.has-hover ? 6px : 4px; height: 12px; background: root.tint; }
+    Rectangle { width: 10px; height: 3px; y: root.boundary ? 10px : 0px; background: root.tint; }
+    property <bool> show: (area.has-hover || label-area.has-hover) && Tf2Tooltips.enabled && !GuideFocus.active;
+    changed show => {
+        delay.running = root.show;
+        if !root.show && Tf2Tooltips.owner == root.owner-id { Tf2Tooltips.visible = false; }
+    }
+    delay := Timer {
+        interval: 500ms; running: false;
+        triggered => {
+            self.running = false;
+            if root.show {
+                Tf2Tooltips.owner = root.owner-id;
+                Tf2Tooltips.title = root.heading;
+                Tf2Tooltips.body = root.description;
+                Tf2Tooltips.footer = root.hint;
+                Tf2Tooltips.anchor-x = root.absolute-position.x + root.width / 2;
+                Tf2Tooltips.anchor-top = root.absolute-position.y - (root.boundary ? 3px : 26px);
+                Tf2Tooltips.anchor-bottom = root.absolute-position.y + root.height;
+                Tf2Tooltips.visible = true;
+            }
+        }
+    }
+    area := TouchArea { clicked => { Tf2Tooltips.visible = false; delay.running = false; root.activate(); } }
+}
+
+component TickField inherits Rectangle {
+    in property <string> heading;
+    in property <string> value;
+    in property <bool> compact;
+    in property <bool> primary;
+    in property <bool> boundary;
+    private property <length> pad: root.primary ? 0px : root.compact ? 8px : 14px;
+    if !root.primary : Rectangle { x: 0px; width: 1px; background: #514b40; }
+    Tf2Heading {
+        x: root.pad; y: 0px; height: 15px; width: parent.width - root.pad;
+        text: root.heading; font-size: root.compact ? 11px : 12px; wrap: no-wrap; overflow: elide;
+        color: root.primary ? (root.boundary ? #ff8977 : #ffcb74) : #b7a88f;
+    }
+    if root.primary : Tf2Heading {
+        x: 0px; y: 17px; height: 18px; width: parent.width;
+        text: root.value; font-size: root.compact ? 14px : 16px; wrap: no-wrap; overflow: elide;
+        color: #f3dfb8;
+    }
+    if !root.primary : body-scroll := ScrollView {
+        x: root.pad; y: 16px; width: parent.width - root.pad - 4px; height: parent.height - self.y;
+        horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: as-needed;
+        viewport-width: self.visible-width;
+        viewport-height: Math.max(self.visible-height, body.preferred-height);
+        body := Tf2Body {
+            x: 0px; y: 0px; width: Math.max(1px, parent.width - 14px);
+            height: self.preferred-height; text: root.value == "" ? "—" : root.value;
+            changed text => { body-scroll.viewport-y = 0px; }
+            color: #f2e3c6; font-size: root.compact ? 14px : 16px; wrap: word-wrap;
+        }
+    }
+}
+
+component CueStrip inherits Tf2Panel {
+    in property <ClipBounds> bounds;
+    in property <PreviewTimeline> info;
+    in property <int> lead;
+    in property <int> tail;
+    in property <bool> compact;
+    in-out property <int> inspected;
+    in property <bool> has-samples;
+    in property <MotionCursor> reading;
+    // A red marker can share the exact tick of a frag when padding is zero.
+    // Track its identity independently from the graph cursor.
+    in-out property <int> cursor;
+    in property <length> detail-height;
+    private property <bool> at-start: root.cursor == -1;
+    private property <bool> at-end: root.cursor == -2;
+    private property <bool> boundary: root.cursor < 0;
+    changed first => { if root.at-start { root.inspected = root.first; } }
+    changed last => { if root.at-end { root.inspected = root.last; } }
+    function select-marker(index: int) {
+        root.cursor = index;
+        root.inspected = index == -1 ? root.first : index == -2 ? root.last : root.info.cues[index].tick;
+        Tf2Tooltips.visible = false;
+    }
+    private property <int> count: root.info.cues.length;
+    private property <int> current: Math.clamp(root.cursor, 0, Math.max(0, root.count - 1));
+    private property <PreviewCue> cue: root.info.cues[root.current];
+    private property <int> first: root.bounds.start;
+    private property <int> last: root.bounds.end;
+    private property <int> range-ticks: Math.max(1, root.bounds.view-end - root.bounds.view-start);
+    private property <length> start-x: (root.first - root.bounds.view-start) / root.range-ticks * rail.width;
+    private property <length> end-x: (root.last - root.bounds.view-start) / root.range-ticks * rail.width;
+    private property <length> split: Math.max(0px, (14px - (root.end-x - root.start-x)) / 2);
+    height: root.detail-height + (root.compact ? 68px : 76px);
+    Rectangle { x: 0px; width: 4px; background: Tf2Colors.gold-hover; }
+    fields := Rectangle {
+        x: 15px; y: root.compact ? 4px : 8px; width: parent.width - 27px;
+        height: root.detail-height - self.y - (root.compact ? 4px : 7px);
+        private property <length> a: Math.min(259px, self.width * 0.22);
+        private property <length> b: self.a + (self.width - self.a) * 0.285;
+        private property <length> c: self.b + (self.width - self.a) * 0.315;
+        TickField {
+            x: 0px; width: fields.a; primary: true; compact: root.compact; boundary: root.boundary;
+            heading: root.at-start ? "Recording start" : root.at-end ? "Recording end" :
+                (root.cue.frag ? "Frag " : "Cue ") + (root.current + 1) + " of " + root.count;
+            value: "Tick " + (root.at-start ? root.first : root.at-end ? root.last : root.cue.tick);
+        }
+        TickField {
+            x: fields.a; width: fields.b - fields.a; compact: root.compact;
+            heading: root.at-start ? (root.info.cues[0].frag ? "First frag" : "First cue") :
+                root.at-end ? (root.info.cues[root.count - 1].frag ? "Last frag" : "Last cue") : root.cue.victim-label;
+            value: root.at-start ? "Tick " + root.info.cues[0].tick :
+                root.at-end ? "Tick " + root.info.cues[root.count - 1].tick : root.cue.victim;
+        }
+        TickField {
+            x: fields.b; width: fields.c - fields.b; compact: root.compact;
+            heading: root.at-start ? "Lead-in" : root.at-end ? "After last tick" : root.cue.weapon-label;
+            value: root.at-start ? root.bounds.before : root.at-end ? root.bounds.after : root.cue.weapon;
+        }
+        TickField {
+            x: fields.c; width: fields.width - fields.c; compact: root.compact;
+            heading: root.at-start ? "Recording ends" : root.at-end ? "Clip duration" : "Tags";
+            value: root.at-start ? "Tick " + root.last : root.at-end ? root.bounds.duration : root.cue.tags;
+        }
+    }
+    Rectangle { x: 15px; y: root.detail-height - 1px; height: 1px; width: parent.width - 27px; background: #514b40; }
+    HorizontalLayout {
+        x: 0px; y: root.detail-height; width: parent.width; height: parent.height - root.detail-height;
+        padding-left: 15px; padding-right: 12px; spacing: 14px;
+        VerticalLayout {
+            width: root.compact ? 165px : 245px; alignment: center; spacing: 3px;
+            Tf2Heading { text: root.info.title; font-size: root.compact ? 14px : 16px; height: 20px; wrap: no-wrap; overflow: elide; }
+            Tf2Body { text: root.info.demo; color: Tf2Colors.muted; height: 18px; font-size: 13px; overflow: elide; }
+            HorizontalLayout {
+                height: 15px; spacing: 6px;
+                Tf2Body { text: !root.has-samples ? (root.boundary ? "No sample" : root.cue.speed) : root.reading.available ? root.reading.speed + " units/s" : "No sample"; color: #8ab3cd; font-size: 13px; }
+                Tf2Body { text: !root.has-samples ? (root.boundary ? "" : root.cue.hp) : root.reading.available ? root.reading.hp + " HP" : ""; color: Tf2Colors.green; font-size: 13px; }
+            }
+        }
+        VerticalLayout {
+            alignment: center; spacing: 3px;
+            Rectangle { height: 20px; }
+            track := Rectangle {
+                height: 26px;
+                // Split cue and boundary hit areas so zero padding still allows both tooltips.
+                rail := Rectangle {
+                    x: 8px; width: parent.width - 16px; y: 11px; height: 4px;
+                    background: Tf2Colors.neutral-hover;
+                    Rectangle { x: root.start-x; width: root.end-x - root.start-x; background: #6697b4; }
+                    Rectangle {
+                        x: (root.info.cues[root.count - 1].tick - root.bounds.view-start) / root.range-ticks * rail.width;
+                        width: Math.max(0px, root.end-x - self.x);
+                        background: #c77b61;
+                    }
+                }
+                for mark[i] in root.info.cues : StripMark {
+                    // Spread nearby numbers while keeping the markers at exact demo times.
+                    property <float> fraction: (mark.tick - root.bounds.view-start) / root.range-ticks;
+                    tick-label: "" + mark.tick;
+                    property <length> gap: root.info.min-gap / root.range-ticks * rail.width;
+                    property <length> slot: rail.width / root.count;
+                    label-width: Math.min(root.last < 10000 ? 39px : 54px, self.slot);
+                    label-offset: self.gap >= self.label-width ? 0px :
+                        ((i + 0.5) * self.slot - self.fraction * rail.width) * ((self.label-width - self.gap) / (self.slot - self.gap));
+                    x: rail.x + self.fraction * rail.width - self.width / 2; y: 0px;
+                    owner-id: -10 - i; selected: root.cursor == i; tint: self.selected ? #ffe0a1 : #efad4a;
+                    heading: (mark.frag ? "FRAG" : "CUE") + "  /  TICK " + mark.tick;
+                    description: (mark.frag ? "A kill occurs here. " : "This event is marked in the demo. ") + "Cue " + (i + 1) + " of " + root.count + ".";
+                    hint: "Click here to inspect this tick. The recording limits stay fixed.";
+                    activate => { root.select-marker(i); }
+                }
+                StripMark {
+                    x: rail.x + root.start-x - root.split - self.width / 2; y: 13px; boundary: true; tint: root.at-start ? #ffb7a9 : #ff6957; owner-id: -1;
+                    activate => { root.select-marker(-1); }
+                    heading: "RECORDING START  /  TICK " + root.first;
+                    description: root.lead == 0 && root.first < root.info.cues[0].tick ? "The window opens before the frag so capture can start in time." : "Lead-in: " + root.bounds.before + " before the first cue at tick " + root.info.cues[0].tick + ".";
+                    hint: root.first == 0 ? "The recording cannot start before tick 0." : "Adjust Before First Tick to move this boundary.";
+                }
+                StripMark {
+                    x: rail.x + root.end-x + root.split - self.width / 2; y: 13px; boundary: true; tint: root.at-end ? #ffb7a9 : #ff6957; owner-id: -2;
+                    activate => { root.select-marker(-2); }
+                    heading: "RECORDING END  /  TICK " + root.last;
+                    description: root.tail == 0 && root.last > root.info.cues[root.count - 1].tick ? "The minimum clip window keeps the final frag inside the capture." : "Tail: " + root.bounds.after + " after the last cue at tick " + root.info.cues[root.count - 1].tick + ".";
+                    hint: "Last cue " + root.count + " of " + root.count + ". Adjust After Last Tick to change the end.";
+                }
+            }
+            HorizontalLayout { height: 15px;
+                Rectangle {
+                    width: start-text.preferred-width + 10px;
+                    background: root.at-start ? #552a22 : transparent;
+                    border-width: 1px; border-color: root.at-start ? #a24d3c : transparent;
+                    start-text := Tf2Body { text: "START  " + root.first; color: root.at-start ? #ffb7a9 : #ff8876; font-size: 13px; horizontal-alignment: center; }
+                    TouchArea { mouse-cursor: pointer; clicked => { root.select-marker(-1); } }
+                }
+                Tf2Body { text: "Last cue " + root.info.cues[root.count - 1].tick + "  +  " + root.tail + "s"; color: Tf2Colors.cream; horizontal-alignment: center; font-size: 13px; }
+                Rectangle {
+                    width: end-text.preferred-width + 10px;
+                    background: root.at-end ? #552a22 : transparent;
+                    border-width: 1px; border-color: root.at-end ? #a24d3c : transparent;
+                    end-text := Tf2Body { text: "END  " + root.last; color: root.at-end ? #ffb7a9 : #ff8876; font-size: 13px; horizontal-alignment: center; }
+                    TouchArea { mouse-cursor: pointer; clicked => { root.select-marker(-2); } }
+                }
+            }
+        }
+    }
+}
+
 component CandidateTableRow inherits Rectangle {
     in property <CandidateRow> entry;
     in property <int> index;
     in property <bool> compact;
-    in property <bool> main-columns;
-    in property <bool> extra-columns;
     in property <length> tag-column-width;
-    in property <bool> show-team;
-    callback drag(int, float, bool, bool);
-    callback selection-done();
+    in property <length> extra;
 
-                height: 30px; clip: true;
-                background: root.entry.selected ? Tf2Colors.gold : (Math.mod(root.index, 2) == 0 ? Tf2Colors.table : Tf2Colors.table-alt);
-                row-focus := FocusScope { }
-                HorizontalLayout {
-                    x: 0px; width: root.width;
-                    padding-left: 8px; padding-right: 8px; spacing: 8px;
-                    if root.main-columns && root.compact : Tf2Body { text: root.entry.score; width: 75px; }
-                    if root.main-columns && root.compact : Tf2Body { text: root.entry.recorded; width: 90px; color: root.entry.recorded == "Recorded" ? Tf2Colors.green : Tf2Colors.cream; horizontal-alignment: center; vertical-alignment: center; }
-                    if root.main-columns && !root.compact : Tf2Body { text: root.entry.recorded; width: 90px; color: root.entry.recorded == "Recorded" ? Tf2Colors.green : Tf2Colors.cream; horizontal-alignment: center; vertical-alignment: center; }
-                    if root.main-columns && !root.compact : Tf2Body { text: root.entry.score; width: 75px; }
-                    if root.main-columns : Tf2Body { text: root.entry.map-name; width: 200px; overflow: elide; }
-                    if root.main-columns : Tf2Body { text: root.entry.class-name; width: 110px; overflow: elide; }
-                    if root.main-columns : Tf2Body { text: root.entry.ticks; width: 160px; overflow: elide; }
-                    if root.extra-columns : Tf2Body { text: root.entry.mode; width: 220px; overflow: elide; }
-                    if root.extra-columns && root.show-team : Tf2Body { text: root.entry.team; width: 90px; overflow: elide; }
-                    if root.extra-columns : Rectangle {
-                        width: root.tag-column-width; height: parent.height; clip: true;
-                        HorizontalLayout {
-                            padding-top: 4px; padding-bottom: 4px; spacing: 4px;
-                            for group in root.entry.tag-groups : HorizontalLayout {
-                                width: (group.width + (group.has-separator ? 18 : 0)) * 1px;
-                                spacing: 4px;
-                                Rectangle {
-                                    width: group.width * 1px;
-                                    background: group.highlighted ? #202a31 : #1b1c1b;
-                                    border-width: 1px;
-                                    border-color: group.highlighted ? #385061 : #343633;
-                                    clip: true;
-                                    HorizontalLayout {
-                                        padding-left: 5px; padding-right: 5px; spacing: 3px;
-                                        Text { text: group.label; color: #8ab3cd; font-family: "Roboto Condensed"; font-size: 12px; vertical-alignment: center; overflow: elide; }
-                                        Text { text: group.tags; color: Tf2Colors.cream; font-family: "Roboto Condensed"; font-size: 12px; vertical-alignment: center; overflow: elide; }
-                                    }
-                                }
-                                if group.has-separator : Rectangle {
-                                    width: 14px; height: parent.height;
-                                    background: #191a19;
-                                    border-width: 1px; border-color: #3c4140;
-                                    Text { width: parent.width; height: parent.height; text: "|"; color: Tf2Colors.muted; font-family: "Roboto Condensed"; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
-                                }
-                            }
-                        }
-                    }
-                }
-                drag-area := TouchArea {
-                    property <bool> drag-selecting; property <bool> dragging; property <bool> drag-additive;
-                    pointer-event(event) => {
-                        if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
-                            row-focus.focus();
-                            self.drag-additive = event.modifiers.control;
-                            self.drag-selecting = self.drag-additive ? !root.entry.selected : true;
-                            self.dragging = true;
-                            root.drag(root.index, 0, self.drag-selecting, self.drag-additive);
-                        }
-                        if (event.button == PointerEventButton.left && (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel)) {
-                            self.dragging = false; root.selection-done();
-                        }
-                    }
-                    moved => { if (self.dragging) { root.drag(root.index, (self.mouse-y - self.pressed-y) / 1px, self.drag-selecting, self.drag-additive); } }
-                }
+    clip: true;
+    background: root.entry.selected ? Tf2Colors.gold : (Math.mod(root.index, 2) == 0 ? Tf2Colors.table : Tf2Colors.table-alt);
+    HorizontalLayout {
+        x: 0px; width: root.width;
+        padding-left: 8px; padding-right: 8px; spacing: 8px;
+        Rectangle { width: 34px; }
+        Rectangle {
+            width: 130px;
+            Tf2Body { x: root.compact ? 0px : 85px; width: 45px; text: root.entry.score; }
+            Tf2Body { x: root.compact ? 50px : 0px; width: 80px; text: root.entry.recorded; color: root.entry.recorded == "Recorded" ? Tf2Colors.green : Tf2Colors.cream; horizontal-alignment: center; }
+        }
+        Tf2Body { text: root.entry.map-name; width: 115px + root.extra; overflow: elide; }
+        Tf2Body { text: root.entry.class-name; width: 68px; overflow: elide; }
+        Tf2Body { text: root.entry.ticks; width: 110px + root.extra; overflow: elide; }
+        Tf2Body { text: root.entry.tags; width: root.tag-column-width; overflow: elide; color: root.entry.selected ? Tf2Colors.cream : #9dc9e6; }
+        Tf2Body { text: root.entry.mode; width: 145px + root.extra; overflow: elide; }
+        Tf2Body { text: root.entry.team; width: 46px; overflow: elide; }
+    }
+}
 
+component CandidateColumnHeading inherits Text {
+    color: Tf2Colors.cream;
+    font-family: "TF2 Build";
+    font-size: 12px;
+    vertical-alignment: center;
 }
 
 component CandidateTable inherits Rectangle {
-    GuideAnchor { target-id: GuideFocus.target == 16 ? 16 : 13; width: Math.min(600px, parent.width * 0.55); height: Math.min(120px, parent.height); }
-    min-width: 0px; min-height: 0px; preferred-width: 0px; preferred-height: 0px;
+    in property <length> footer-height;
+    in property <bool> expanded;
+    callback toggle-graphs();
+    callback play(int);
     in property <[CandidateRow]> rows;
     in property <bool> compact;
     in property <int> tags-width-px: 160;
     in-out property <length> horizontal-offset;
-    callback drag(int, float, bool, bool);
+    callback drag(int, int, bool, bool);
     callback selection-done();
 
+    min-width: 0px; min-height: 0px; preferred-width: 0px; preferred-height: 0px;
     background: Tf2Colors.panel-dark;
     border-width: 1px;
     border-color: Tf2Colors.border;
     clip: true;
-    private property <length> content-width: root.width;
-    private property <int> page: 0;
-    private property <int> capacity: Math.max(1, Math.floor((root.height - 66px) / 30px));
-    private property <int> pages: Math.max(1, Math.ceil(root.rows.length / root.capacity));
-    private property <int> current: Math.min(root.page, root.pages - 1);
-    private property <bool> more-columns: false;
-    private property <bool> guiding-columns: GuideFocus.active && GuideFocus.target >= 40 && GuideFocus.target <= 47;
-    private property <bool> show-extra: root.guiding-columns ? GuideFocus.target >= 45 : root.more-columns;
-    private property <bool> show-team: !root.compact || (root.guiding-columns && GuideFocus.target == 46);
-    private property <bool> main-columns: root.width >= 1250px || !root.show-extra;
-    private property <bool> extra-columns: root.width >= 1250px || root.show-extra;
-    private property <length> tag-column-width: Math.max(80px, root.width - (root.width >= 1250px ? (root.show-team ? 1017px : 919px) : (root.show-team ? 350px : 252px)));
 
+    private property <length> row-height: 30px;
+    // Allow room for overlay scrollbars without covering the last column or row.
+    private property <length> scrollbar-gutter: 16px;
+    // Share spare room between map, tick, server and primary tag columns.
+    private property <length> extra: Math.clamp((root.usable-width - 720px - root.tags-width-px * 1px) / 4, 0px, 105px);
+    private property <length> fixed-columns-width: 720px + 3 * root.extra;
+    private property <length> usable-width: Math.max(0px, candidate-list.visible-width - root.scrollbar-gutter);
+    private property <length> tag-column-width: Math.max(root.tags-width-px * 1px, root.usable-width - root.fixed-columns-width);
+    private property <length> row-width: root.fixed-columns-width + root.tag-column-width;
+    private property <length> rows-height: root.rows.length * root.row-height;
+    private property <length> max-horizontal-scroll: Math.max(0px, root.row-width - root.usable-width);
+    private property <length> row-viewport-height: Math.max(0px, candidate-list.visible-height - root.horizontal-scrollbar-space);
+    private property <length> horizontal-scrollbar-space: root.max-horizontal-scroll > 0px ? root.scrollbar-gutter : 0px;
+    private property <length> max-vertical-scroll: Math.max(0px, candidate-list.viewport-height - candidate-list.visible-height);
+    private property <int> first-row: Math.max(0, Math.floor(-candidate-list.viewport-y / root.row-height));
+    private property <int> visible-rows: Math.max(0, Math.min(root.rows.length - root.first-row, Math.ceil(candidate-list.visible-height / root.row-height) + 1));
+
+    private property <int> guided-column: GuideFocus.active && GuideFocus.target >= 40 && GuideFocus.target <= 47 ? GuideFocus.target : 0;
+    private property <length> guided-left:
+        root.guided-column == 40 ? first-columns.x + recorded-heading.x :
+        root.guided-column == 41 ? first-columns.x + score-heading.x :
+        root.guided-column == 42 ? map-heading.x :
+        root.guided-column == 43 ? class-heading.x :
+        root.guided-column == 44 ? tick-heading.x :
+        root.guided-column == 45 ? server-heading.x :
+        root.guided-column == 46 ? team-heading.x : tags-heading.x;
+    private property <length> guided-width:
+        root.guided-column == 40 ? recorded-heading.width :
+        root.guided-column == 41 ? score-heading.width :
+        root.guided-column == 42 ? map-heading.width :
+        root.guided-column == 43 ? class-heading.width :
+        root.guided-column == 44 ? tick-heading.width :
+        root.guided-column == 45 ? server-heading.width :
+        root.guided-column == 46 ? team-heading.width : Math.min(220px, tags-heading.width);
+
+    function row-at(viewport-y: length) -> int {
+        let y = Math.clamp(viewport-y, 0px, Math.max(0px, root.row-viewport-height - 1px));
+        return Math.clamp(Math.floor((y - candidate-list.viewport-y) / root.row-height), 0, root.rows.length - 1);
+    }
+
+    function reveal-guided-column() {
+        if root.guided-column != 0 {
+            root.horizontal-offset = Math.clamp(root.horizontal-offset,
+                -Math.min(root.max-horizontal-scroll, root.guided-left),
+                Math.min(0px, root.usable-width - root.guided-left - root.guided-width));
+        }
+    }
+
+    changed rows => {
+        if !drag-area.same-model { drag-area.finish(); }
+    }
+    changed guided-column => { root.reveal-guided-column(); }
+    changed guided-left => { root.reveal-guided-column(); }
+    changed guided-width => { root.reveal-guided-column(); }
+    changed usable-width => { root.reveal-guided-column(); }
+    changed max-horizontal-scroll => {
+        root.horizontal-offset = Math.clamp(root.horizontal-offset, -root.max-horizontal-scroll, 0px);
+        root.reveal-guided-column();
+    }
+    changed max-vertical-scroll => {
+        candidate-list.viewport-y = Math.clamp(candidate-list.viewport-y, -root.max-vertical-scroll, 0px);
+    }
+
+    GuideAnchor { target-id: GuideFocus.target == 16 ? 16 : 13; width: Math.min(600px, parent.width * 0.55); height: Math.min(120px, parent.height); }
     Rectangle {
-            x: 0px; y: 0px; width: root.width; height: 30px; background: Tf2Colors.neutral; clip: true;
-            HorizontalLayout {
-                x: 0px; width: root.content-width;
-                padding-left: 8px; padding-right: 8px; spacing: 8px;
-                if root.main-columns && root.compact : Text { text: "SCORE"; width: 75px; color: Tf2Colors.cream; font-family: "TF2 Build"; font-size: 12px; vertical-alignment: center; GuideAnchor { target-id: 41; width: parent.width; height: Math.min(120px, root.height - 34px); } }
-                if root.main-columns && root.compact : Text { text: "RECORDED"; width: 90px; color: Tf2Colors.cream; font-family: "TF2 Build"; font-size: 12px; vertical-alignment: center; horizontal-alignment: center; GuideAnchor { target-id: 40; width: parent.width; height: Math.min(120px, root.height - 34px); } }
-                if root.main-columns && !root.compact : Text { text: "RECORDED"; width: 90px; color: Tf2Colors.cream; font-family: "TF2 Build"; font-size: 12px; vertical-alignment: center; horizontal-alignment: center; GuideAnchor { target-id: 40; width: parent.width; height: Math.min(120px, root.height - 34px); } }
-                if root.main-columns && !root.compact : Text { text: "SCORE"; width: 75px; color: Tf2Colors.cream; font-family: "TF2 Build"; font-size: 12px; vertical-alignment: center; GuideAnchor { target-id: 41; width: parent.width; height: Math.min(120px, root.height - 34px); } }
-                if root.main-columns : Text { text: "MAP"; width: 200px; color: Tf2Colors.cream; font-family: "TF2 Build"; font-size: 12px; vertical-alignment: center; GuideAnchor { target-id: 42; width: parent.width; height: Math.min(120px, root.height - 34px); } }
-                if root.main-columns : Text { text: "CLASS"; width: 110px; color: Tf2Colors.cream; font-family: "TF2 Build"; font-size: 12px; vertical-alignment: center; GuideAnchor { target-id: 43; width: parent.width; height: Math.min(120px, root.height - 34px); } }
-                if root.main-columns : Text { text: "KILL TICK"; width: 160px; color: Tf2Colors.cream; font-family: "TF2 Build"; font-size: 12px; vertical-alignment: center; GuideAnchor { target-id: 44; width: parent.width; height: Math.min(120px, root.height - 34px); } }
-                if root.extra-columns : Text { text: "SERVER TYPE"; width: 220px; color: Tf2Colors.cream; font-family: "TF2 Build"; font-size: 12px; vertical-alignment: center; GuideAnchor { target-id: 45; width: parent.width; height: Math.min(120px, root.height - 34px); } }
-                if root.extra-columns && root.show-team : Text { text: "TEAM"; width: 90px; color: Tf2Colors.cream; font-family: "TF2 Build"; font-size: 12px; vertical-alignment: center; GuideAnchor { target-id: 46; width: parent.width; height: Math.min(120px, root.height - 34px); } }
-                if root.extra-columns : Text { text: "TAGS"; width: root.tag-column-width; color: Tf2Colors.cream; font-family: "TF2 Build"; font-size: 12px; vertical-alignment: center; GuideAnchor { target-id: 47; width: Math.min(220px, parent.width); height: Math.min(120px, root.height - 34px); } }
+        x: 0px; y: 0px; width: root.width; height: root.row-height;
+        background: Tf2Colors.neutral;
+        clip: true;
+
+        HorizontalLayout {
+            x: root.horizontal-offset; width: root.row-width; height: parent.height;
+            padding-left: 8px; padding-right: 8px; spacing: 8px;
+            CandidateColumnHeading {
+                width: 34px; text: "PLAY"; horizontal-alignment: center;
+                GuideAnchor { target-id: 35; width: parent.width; height: 60px; }
+            }
+            first-columns := Rectangle {
+                width: 130px;
+                recorded-heading := CandidateColumnHeading { x: root.compact ? 50px : 0px; width: 80px; text: "RECORDED"; horizontal-alignment: center; }
+                score-heading := CandidateColumnHeading { x: root.compact ? 0px : 85px; width: 45px; text: "SCORE"; }
+            }
+            map-heading := CandidateColumnHeading { text: "MAP"; width: 115px + root.extra; }
+            class-heading := CandidateColumnHeading { text: "CLASS"; width: 68px; }
+            tick-heading := CandidateColumnHeading { text: "KILL TICK"; width: 110px + root.extra; }
+            tags-heading := CandidateColumnHeading { text: "TAGS"; width: root.tag-column-width; }
+            server-heading := CandidateColumnHeading { text: "SERVER TYPE"; width: 145px + root.extra; }
+            team-heading := CandidateColumnHeading { text: "TEAM"; width: 46px; }
+        }
+
+        GuideAnchor {
+            target-id: root.guided-column;
+            x: Math.max(0px, root.guided-left + root.horizontal-offset);
+            width: Math.max(0px, Math.min(root.usable-width, root.guided-left + root.horizontal-offset + root.guided-width) - self.x);
+            height: Math.min(120px, root.height);
+        }
+    }
+
+    // Keep focus outside the scroll content so focusing a row cannot move the viewport.
+    row-focus := FocusScope {
+        x: 0px; y: 0px; width: 0px; height: 0px;
+        focus-lost(reason) => { drag-area.finish(); }
+    }
+
+    candidate-list := ScrollView {
+        x: 0px; y: root.row-height; width: root.width; height: Math.max(0px, root.height - root.row-height - root.footer-height);
+        horizontal-scrollbar-policy: as-needed;
+        vertical-scrollbar-policy: as-needed;
+        mouse-drag-pan-enabled: false;
+        viewport-x <=> root.horizontal-offset;
+        viewport-width: root.row-width + root.scrollbar-gutter;
+        viewport-height: Math.max(self.visible-height, root.rows-height + root.horizontal-scrollbar-space);
+
+        for slot in root.visible-rows : CandidateTableRow {
+            x: 0px; y: self.index * root.row-height; width: root.row-width; height: root.row-height;
+            index: root.first-row + slot;
+            entry: root.rows[self.index];
+            compact: root.compact;
+            tag-column-width: root.tag-column-width; extra: root.extra;
+        }
+
+        // Keep the pointer in viewport coordinates while rows move underneath it.
+        drag-area := TouchArea {
+            x: 0px; y: 0px; width: root.row-width; height: root.rows-height;
+            property <[CandidateRow]> drag-model;
+            property <bool> same-model: self.drag-model == root.rows;
+            property <bool> dragging;
+            property <bool> active-drag: self.dragging && self.same-model;
+            property <int> start-row;
+            property <int> target-row;
+            property <bool> drag-selecting;
+            property <bool> drag-additive;
+            property <length> pointer-y;
+            property <length> edge-distance:
+                self.pointer-y < 0px ? self.pointer-y : Math.max(0px, self.pointer-y - root.row-viewport-height);
+
+            function update-target() {
+                if self.active-drag {
+                    let row = root.row-at(self.pointer-y);
+                    if row != self.target-row {
+                        self.target-row = row;
+                        root.drag(self.start-row, row, self.drag-selecting, self.drag-additive);
+                    }
+                }
+            }
+
+            function scroll-vertical(delta: length) {
+                candidate-list.viewport-y = Math.clamp(candidate-list.viewport-y + delta, -root.max-vertical-scroll, 0px);
+                self.update-target();
+            }
+
+            function finish() {
+                if self.dragging {
+                    self.dragging = false;
+                    self.drag-model = [];
+                    root.selection-done();
+                }
+            }
+
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left && root.rows.length > 0 {
+                    row-focus.focus();
+                    self.pointer-y = self.pressed-y + candidate-list.viewport-y;
+                    self.start-row = root.row-at(self.pointer-y);
+                    self.target-row = self.start-row;
+                    self.drag-additive = event.modifiers.control;
+                    self.drag-selecting = !self.drag-additive || !root.rows[self.start-row].selected;
+                    self.drag-model = root.rows;
+                    self.dragging = true;
+                    root.drag(self.start-row, self.start-row, self.drag-selecting, self.drag-additive);
+                }
+                if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                    self.pointer-y = self.mouse-y + candidate-list.viewport-y;
+                    self.update-target();
+                    self.finish();
+                }
+                if event.kind == PointerEventKind.cancel {
+                    self.finish();
+                }
+            }
+
+            moved => {
+                self.pointer-y = self.mouse-y + candidate-list.viewport-y;
+                self.update-target();
+            }
+
+            scroll-event(event) => {
+                if !self.active-drag { return reject; }
+                self.pointer-y = self.mouse-y + candidate-list.viewport-y;
+                root.horizontal-offset = Math.clamp(root.horizontal-offset + event.delta-x, -root.max-horizontal-scroll, 0px);
+                self.scroll-vertical(event.delta-y);
+                return accept;
             }
         }
-        candidate-list := Rectangle {
-            x: 0px; y: 30px; width: root.width; height: Math.max(0px, root.height - 64px);
-            for slot in root.capacity : CandidateTableRow {
-                y: slot * 30px; width: parent.width; height: 30px;
-                index: root.current * root.capacity + slot;
-                entry: root.rows[self.index]; visible: self.index < root.rows.length;
-                compact: root.compact; main-columns: root.main-columns; extra-columns: root.extra-columns; show-team: root.show-team; tag-column-width: root.tag-column-width;
-                drag(index, delta, selecting, additive) => { root.drag(index, delta, selecting, additive); }
-                selection-done => { root.selection-done(); }
+
+        for slot in root.visible-rows : Tf2Button {
+                    property <int> row-index: root.first-row + slot;
+                    property <CandidateRow> entry: root.rows[self.row-index];
+                    x: 9px; y: (root.first-row + slot) * root.row-height + 4px; width: 32px; height: 22px;
+                    play-icon: true; accessible-role: button; accessible-label: "Preview " + self.entry.demo + " at " + self.entry.ticks + " in TF2";
+                    tone: self.entry.selected ? Tf2Colors.blu : Tf2Colors.neutral;
+                    hover-tone: Tf2Colors.blu-hover; pressed-tone: Tf2Colors.blu-pressed;
+                    tooltip-id: 1000 + self.row-index; tooltip-title: "PREVIEW IN TF2";
+                    tooltip-body: "Open this highlight in TF2 with your lead-in time. Your selection stays unchanged.";
+                    tooltip-footer: "Previewing does not start recording.";
+                    clicked => { root.play(self.row-index); }
+                }
+
+        Timer {
+            interval: 32ms;
+            running: drag-area.active-drag && (
+                (drag-area.edge-distance < 0px && candidate-list.viewport-y < 0px) ||
+                (drag-area.edge-distance > 0px && candidate-list.viewport-y > -root.max-vertical-scroll));
+            triggered => {
+                let step = Math.clamp(8px + Math.abs(drag-area.edge-distance) / 2, 12px, 36px);
+                drag-area.scroll-vertical(drag-area.edge-distance < 0px ? step : -step);
             }
         }
-        Rectangle {
-            x: 0px; y: root.height - 34px; width: root.width; height: 34px;
-            HorizontalLayout { height: 34px; spacing: 6px;
-            if root.width < 1250px : Tf2Button { width: 150px; height: 30px; label-font-size: 12px; text: root.show-extra ? "Main columns" : "Server / tags"; clicked => { root.more-columns = !root.more-columns; } }
-            Rectangle { horizontal-stretch: 1; }
-            Tf2Button { width: 88px; height: 30px; label-font-size: 12px; text: "Previous"; enabled: root.current > 0; clicked => { root.page = root.current - 1; } }
-            Tf2Body { width: 110px; height: 30px; text: "Page " + (root.current + 1) + " / " + root.pages; horizontal-alignment: center; }
-            Tf2Button { width: 72px; height: 30px; label-font-size: 12px; text: "Next"; enabled: root.current + 1 < root.pages; clicked => { root.page = root.current + 1; } }
-        }
+    }
+    if root.footer-height > 0px : Tf2Button {
+        x: 1px; y: root.height - root.footer-height + 1px; width: 202px; height: 30px;
+        label-font-size: 12px;
+        text: root.expanded ? "COLLAPSE GRAPHS VIEW" : "EXPAND GRAPHS VIEW";
+        clicked => { root.toggle-graphs(); }
     }
 }
 
@@ -423,9 +833,8 @@ component MultiSelectDropdown inherits Rectangle {
     callback search-edited(string);
     callback toggled(string);
 
-    private property <int> page: 0;
-    private property <int> pages: Math.max(1, Math.ceil(root.options.length / 5));
-    private property <int> current: Math.min(root.page, root.pages - 1);
+    private property <length> option-height: 28px;
+
     height: 34px;
     background: area.pressed ? Tf2Colors.neutral-pressed : area.has-hover ? Tf2Colors.neutral-hover : Tf2Colors.panel-dark;
     border-width: 1px;
@@ -439,18 +848,25 @@ component MultiSelectDropdown inherits Rectangle {
         Tf2Panel {
             VerticalLayout {
                 padding: 8px; spacing: 6px;
-                Tf2LineEdit { height: 32px; text <=> root.search-text; placeholder: root.search-placeholder; centered: true; edited(value) => { root.page = 0; root.search-edited(value); } }
-                Rectangle { height: 140px;
-                    for slot in 5 : Tf2CheckBox {
-                        private property <int> index: root.current * 5 + slot;
-                        y: slot * 28px; width: parent.width; height: 28px; visible: index < root.options.length;
-                        text: root.options[index].value; checked: root.options[index].selected; toggled(checked) => { root.toggled(root.options[index].value); }
-                    }
+                Tf2LineEdit {
+                    height: 32px; text <=> root.search-text; placeholder: root.search-placeholder; centered: true;
+                    edited(value) => { options-list.viewport-y = 0px; root.search-edited(value); }
                 }
-                HorizontalLayout { height: 26px; spacing: 5px;
-                    Tf2Button { width: 80px; height: 26px; text: "Previous"; label-font-size: 11px; enabled: root.current > 0; clicked => { root.page = root.current - 1; } }
-                    Tf2Body { text: (root.current + 1) + " / " + root.pages; horizontal-alignment: center; }
-                    Tf2Button { width: 64px; height: 26px; text: "Next"; label-font-size: 11px; enabled: root.current + 1 < root.pages; clicked => { root.page = root.current + 1; } }
+                options-list := ScrollView {
+                    vertical-stretch: 1;
+                    horizontal-scrollbar-policy: always-off;
+                    vertical-scrollbar-policy: as-needed;
+                    mouse-drag-pan-enabled: false;
+                    viewport-width: self.visible-width;
+                    viewport-height: Math.max(self.visible-height, root.options.length * root.option-height);
+
+                    for option[index] in root.options : Tf2CheckBox {
+                        x: 0px; y: index * root.option-height;
+                        width: Math.max(0px, options-list.visible-width - 16px);
+                        height: root.option-height;
+                        text: option.value; checked: option.selected;
+                        toggled(checked) => { root.toggled(option.value); }
+                    }
                 }
                 Tf2Button { height: 30px; text: "CLOSE"; label-font-size: 12px; clicked => { filter-popup.close(); } }
             }
@@ -477,7 +893,28 @@ component ClassMultiSelectDropdown inherits Rectangle {
     border-color: area.has-hover ? Tf2Colors.border-bright : Tf2Colors.border;
     Text { x: 9px; width: parent.width - 34px; height: parent.height; text: root.summary; color: Tf2Colors.cream; font-family: "Roboto Condensed"; font-size: 13px; vertical-alignment: center; overflow: elide; }
     Text { x: parent.width - 26px; width: 18px; height: parent.height; text: "▼"; color: Tf2Colors.muted; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
-    area := TouchArea { clicked => { class-popup.show(); } }
+    private property <bool> show-summary: area.has-hover && Tf2Tooltips.enabled && !GuideFocus.active;
+    changed show-summary => {
+        delay.running = root.show-summary;
+        if !root.show-summary && Tf2Tooltips.owner == -30 { Tf2Tooltips.visible = false; }
+    }
+    delay := Timer {
+        interval: 500ms; running: false;
+        triggered => {
+            self.running = false;
+            if root.show-summary {
+                Tf2Tooltips.owner = -30;
+                Tf2Tooltips.title = "CLASS FILTER";
+                Tf2Tooltips.body = root.summary;
+                Tf2Tooltips.footer = "Click to select classes";
+                Tf2Tooltips.anchor-x = root.absolute-position.x + root.width / 2;
+                Tf2Tooltips.anchor-top = root.absolute-position.y;
+                Tf2Tooltips.anchor-bottom = root.absolute-position.y + root.height;
+                Tf2Tooltips.visible = true;
+            }
+        }
+    }
+    area := TouchArea { clicked => { delay.running = false; Tf2Tooltips.visible = false; class-popup.show(); } }
     class-popup := PopupWindow {
         x: 0px; y: root.height; width: 238px; height: 200px;
         close-policy: PopupClosePolicy.close-on-click-outside;
@@ -726,7 +1163,7 @@ export component AppWindow inherits Window {
     title: "TF2 Demo Toolkit";
     icon: @image-url("assets/branding/toolkit-256.png");
     preferred-width: 1100px; preferred-height: 580px;
-    min-width: 800px; min-height: root.selected-page == 2 ? root.header-height + (86px + root.recording-body-height * 1px) * (root.width >= 1250px ? 1.2 : 1) : root.selected-page == 3 && !root.compact-header ? 400px : 480px;
+    min-width: 800px; min-height: root.selected-page == 2 ? root.header-height + (86px + (root.recording-settings-section == 0 ? 273px : root.recording-body-height * 1px)) * (root.width >= 1250px ? 1.2 : 1) : root.selected-page == 3 && !root.compact-header ? 400px : 480px;
     background: Tf2Colors.app;
 
     in-out property <int> selected-page: 0;
@@ -773,7 +1210,6 @@ export component AppWindow inherits Window {
     in-out property <int> imported-demo-count: 0;
     in-out property <int> parse-step: 0;
     in-out property <bool> parse-options-ready: false;
-    in-out property <[string]> log-lines;
     in-out property <bool> help-dialog-open: false;
     in-out property <bool> help-dialog-compact: false;
     in-out property <string> help-dialog-title;
@@ -796,10 +1232,15 @@ export component AppWindow inherits Window {
     in-out property <bool> config-status-warning: false;
     in-out property <string> background-process-status: "READY";
     in-out property <bool> background-process-active: true;
+    in-out property <bool> batch-stoppable;
+    in-out property <bool> stop-pending;
+    callback stop-after-clip();
     in-out property <bool> recording-ready: false;
     in-out property <bool> recording-settings-syncing: false;
     in-out property <string> log-text;
     in-out property <float> progress-value: 0;
+    in-out property <string> parse-phase: "Preparing demos";
+    in-out property <string> parse-percent: "Starting…";
     in-out property <bool> busy: false;
     in-out property <string> resource-plan-text;
     in-out property <string> batch-estimate: "Choose demos and an export location to calculate pre-flight estimates.";
@@ -831,6 +1272,27 @@ export component AppWindow inherits Window {
     in-out property <int> minimum-score: 0;
     in-out property <int> candidate-tags-width: 160;
     in-out property <string> candidate-summary;
+    pure callback timeline-bounds(int, int, int, int) -> ClipBounds;
+    in-out property <PreviewTimeline> preview-timeline;
+    in-out property <MotionData> motion;
+    in-out property <int> motion-request;
+    in-out property <int> inspected-tick;
+    in-out property <bool> graphs-open;
+    callback load-motion(int);
+    pure callback motion-reading(int, int) -> MotionCursor;
+    pure callback motion-curve(int, bool, int, int) -> GraphLine;
+    pure callback inspect-motion(int, int, int, int) -> MotionCursor;
+    in-out property <int> selected-marker: 0;
+    private property <string> timeline-key: root.preview-timeline.selection-key;
+    private property <length> detail-height: root.selected-count == 1 && root.preview-timeline.cues.length > 0 ? (root.compact ? 44px : 54px) : 0px;
+    changed timeline-key => {
+        root.selected-marker = 0;
+        root.inspected-tick = root.preview-timeline.cues.length > 0 ? root.preview-timeline.cues[0].tick : 0;
+        root.graphs-open = false;
+    }
+    private property <bool> can-graph: root.selected-count == 1 && root.preview-timeline.cues.length > 0 && !GuideFocus.active && (!root.compact || !root.candidate-filters-open);
+    private property <length> graph-footer-height: root.can-graph ? 34px : 0px;
+    private property <bool> docked: root.can-graph && root.width >= 1340px && root.height >= 820px;
     in-out property <int> selected-count: 0;
     in-out property <bool> all-visible-selected: false;
     in-out property <length> candidate-horizontal-offset: 0px;
@@ -875,6 +1337,13 @@ export component AppWindow inherits Window {
     in-out property <string> hlae-path;
     in-out property <string> ffmpeg-path;
     in-out property <string> recording-directory;
+    in-out property <string> batch-launch-options;
+    in-out property <string> batch-grouping: "Primary tag";
+    in-out property <string> batch-naming: "Current names";
+    in-out property <string> batch-example;
+    changed batch-launch-options => { if !root.recording-settings-syncing { root.recording-settings-changed(); } }
+    changed batch-grouping => { if !root.recording-settings-syncing { root.recording-settings-changed(); } }
+    changed batch-naming => { if !root.recording-settings-syncing { root.recording-settings-changed(); } }
     in-out property <string> manual-hlae-launch-options;
     in-out property <bool> manual-hlae-launch-options-valid: true;
     in-out property <string> manual-hlae-launch-options-status: "OPTIONAL";
@@ -927,10 +1396,10 @@ export component AppWindow inherits Window {
     callback refresh-parse-estimate();
     callback show-parse-estimate-details();
     callback start-batch(); callback cancel-batch(); callback load-export(); callback open-export();
-    callback refresh-filter(string, int); callback drag-select-candidates(int, float, bool, bool); callback selection-changed(); callback select-all-visible();
+    callback refresh-filter(string, int); callback drag-select-candidates(int, int, bool, bool); callback selection-changed(); callback select-all-visible();
     callback set-tag-filter(string); callback toggle-class-filter(string); callback toggle-map-filter(string); callback search-map-filters(string);
     callback toggle-server-type-filter(string); callback search-server-type-filters(string); callback set-recorded-filter(string);
-    callback preview-selected(); callback launch-manual-hlae(); callback record-selected(); callback choose-setting-path(string); callback recording-settings-changed();
+    callback preview-row(int); callback launch-manual-hlae(); callback record-selected(); callback choose-setting-path(string); callback recording-settings-changed();
     callback view-selected-details(); callback view-recording-logs(); callback update-recording-estimate();
 
     changed tf2-path => { if !root.recording-settings-syncing { root.recording-settings-changed(); } }
@@ -994,7 +1463,7 @@ export component AppWindow inherits Window {
     changed performance-profile => { root.refresh-parse-estimate(); }
 
     private property <float> guided-scale: self.width >= 1250px && (self.height >= 540px || root.selected-page == 2 || (root.selected-page == 0 && root.parse-step == 0 && root.imported-demo-count == 0)) ? 1.2 : 1;
-    private property <int> recording-body-height: root.recording-settings-section == 0 ? 273
+    private property <int> recording-body-height: root.recording-settings-section == 0 ? 395
         : root.recording-settings-section == 1 ? 217
         : root.recording-settings-section == 3 ? 265
         : root.recording-settings-section == 4 ? 290
@@ -1144,12 +1613,24 @@ export component AppWindow inherits Window {
                 }
                 if root.parse-step == 2 && root.parse-started : VerticalLayout {
                     spacing: (6px * root.guided-scale);
-                    Tf2Heading { height: (28px * root.guided-scale); text: root.busy ? "Parsing your demos" : root.has-export ? "Your candidates are ready" : "Parsing stopped"; font-size: (24px * root.guided-scale); }
-                    Tf2Body { height: (26px * root.guided-scale); text: root.status-text; font-size: (12px * root.guided-scale); color: #8ab3cd; overflow: elide; }
-                    Tf2Panel { vertical-stretch: 1; VerticalLayout { padding: (8px * root.guided-scale); spacing: (4px * root.guided-scale); Tf2Heading { height: (22px * root.guided-scale); text: "Analysis log"; } PagedText { text: root.log-text; follow-latest: true; vertical-stretch: 1; } } }
+                    HorizontalLayout {
+                        height: 28px * root.guided-scale;
+                        Tf2Heading { text: root.busy ? root.parse-phase : root.has-export ? "Your candidates are ready" : "Parsing stopped"; font-size: 22px * root.guided-scale; horizontal-stretch: 1; }
+                        Tf2Heading { text: root.parse-percent; font-size: 20px * root.guided-scale; color: #efad4a; }
+                    }
+                    Tf2Progress {
+                        guide-id: 12; height: 16px * root.guided-scale; value: root.progress-value;
+                        running: root.busy; fill-color: #efad4a;
+                    }
+                    HorizontalLayout {
+                        height: 24px * root.guided-scale; spacing: 8px;
+                        Tf2Body { text: root.status-text; font-size: 14px * root.guided-scale; color: #9dc9e6; overflow: elide; horizontal-stretch: 1; }
+                        Tf2Body { text: root.parse-time-left; font-size: 14px * root.guided-scale; }
+                    }
+                    Tf2Panel { vertical-stretch: 1; VerticalLayout { padding: (8px * root.guided-scale); spacing: (4px * root.guided-scale); Tf2Heading { height: (22px * root.guided-scale); text: "Analysis log"; } LiveLog { text: root.log-text; vertical-stretch: 1; } } }
                 }
             }
-            if root.parse-step > 0 : Tf2Panel {
+            if root.parse-step > 0 && !(root.parse-step == 2 && root.parse-started) : Tf2Panel {
                 guide-id: 8; height: root.parse-short ? (58px * root.guided-scale) : (68px * root.guided-scale);
                 HorizontalLayout { padding: (8px * root.guided-scale); spacing: (10px * root.guided-scale);
                     Tf2Body { text: root.parse-estimate-overview; wrap: word-wrap; color: #8ab3cd; font-size: root.parse-short ? (12px * root.guided-scale) : (13px * root.guided-scale); }
@@ -1160,12 +1641,12 @@ export component AppWindow inherits Window {
                 height: (36px * root.guided-scale); spacing: (8px * root.guided-scale);
                 if root.parse-step == 0 : Tf2Button { width: (264px * root.guided-scale); height: (36px * root.guided-scale); label-font-size: (13px * root.guided-scale); guide-id: 3; text: "Load previously parsed export"; enabled: !root.busy && !root.importing-demos; tone: Tf2Colors.gold; hover-tone: Tf2Colors.gold-hover; pressed-tone: Tf2Colors.gold-pressed; clicked => { root.load-export(); } }
                 if root.parse-step == 0 : Tf2Button { width: 160px * root.guided-scale; height: (36px * root.guided-scale); label-font-size: (12px * root.guided-scale); text: "Previously Parsed?"; clicked => { root.show-export-help(); } }
-                if root.parse-step > 0 : Tf2Button { width: (90px * root.guided-scale); height: (36px * root.guided-scale); text: "Back"; enabled: !root.busy && !root.importing-demos; clicked => { root.navigate-parse-step(root.parse-step - 1); } }
+                if root.parse-step > 0 : Tf2Button { width: (90px * root.guided-scale); height: (36px * root.guided-scale); text: root.imported-demo-count == 0 ? "New parse" : "Back"; enabled: !root.busy && !root.importing-demos; clicked => { root.navigate-parse-step(root.imported-demo-count == 0 ? 0 : root.parse-step - 1); } }
                 if root.parse-step == 2 && root.busy : Tf2Button { width: (90px * root.guided-scale); height: (36px * root.guided-scale); text: "Cancel"; clicked => { root.cancel-batch(); } }
-                if root.parse-step != 2 : Rectangle { horizontal-stretch: 1; }
-                if root.parse-step == 2 : VerticalLayout { horizontal-stretch: 1; spacing: (3px * root.guided-scale);
-                    Tf2Body { height: (20px * root.guided-scale); font-size: (12px * root.guided-scale); overflow: elide; text: root.parse-started ? Math.round(root.progress-value * 100) + "% · " + root.parse-time-left : root.parse-time-left; horizontal-alignment: center; color: Tf2Colors.muted; }
-                    Tf2Progress { guide-id: 12; height: (10px * root.guided-scale); value: root.parse-started ? root.progress-value : 0; }
+                if root.parse-step != 2 || root.parse-started : Rectangle { horizontal-stretch: 1; }
+                if root.parse-step == 2 && !root.parse-started : VerticalLayout { horizontal-stretch: 1; spacing: (3px * root.guided-scale);
+                    Tf2Body { height: (20px * root.guided-scale); font-size: (12px * root.guided-scale); overflow: elide; text: root.parse-time-left; horizontal-alignment: center; color: Tf2Colors.muted; }
+                    Tf2Progress { guide-id: 12; height: (10px * root.guided-scale); value: 0; }
                 }
                 if root.parse-step < 2 : Tf2Button { guide-id: 4; width: (170px * root.guided-scale); height: (36px * root.guided-scale); text: "Continue"; enabled: !root.busy && !root.importing-demos && (root.parse-step == 0 ? root.imported-demo-count > 0 : root.parse-options-ready); tone: Tf2Colors.red; hover-tone: Tf2Colors.red-hover; pressed-tone: Tf2Colors.red-pressed; clicked => { root.navigate-parse-step(root.parse-step + 1); } }
                 if root.parse-step == 2 && (!root.parse-started || root.busy || !root.has-export) : Tf2Button { width: (190px * root.guided-scale); height: (36px * root.guided-scale); guide-id: 11; text: root.busy ? "Parsing..." : root.parse-started ? "Retry parsing" : "Parse " + root.imported-demo-count + " demos"; enabled: !root.busy && root.parse-options-ready; tone: Tf2Colors.red; hover-tone: Tf2Colors.red-hover; pressed-tone: Tf2Colors.red-pressed; clicked => { root.start-batch(); } }
@@ -1209,9 +1690,9 @@ export component AppWindow inherits Window {
                 height: 34px; spacing: 5px;
                 Tf2LineEdit { guide-id: 14; text <=> root.tag-filter; placeholder: "ALL TAGS: AIRSHOT, MEDIC PICK"; centered: true; edited(value) => { root.set-tag-filter(value); } }
                 Tf2Button { width: 98px; height: 32px; text: root.candidate-filters-open ? "CLOSE" : "FILTERS"; clicked => { root.candidate-filters-open = !root.candidate-filters-open; } }
-                Tf2Button { width: 150px; height: 32px; text: "MANUAL CAMERA"; label-font-size: 12px; enabled: root.selected-count == 1 && root.recording-ready; tone: Tf2Colors.gold; hover-tone: Tf2Colors.gold-hover; pressed-tone: Tf2Colors.gold-pressed; guide-id: 36; tooltip-id: 2; tooltip-title: "MANUAL CAMERA (MIRV)"; tooltip-body: root.selected-count != 1 ? "Select exactly one candidate for this action." : !root.recording-ready ? "Wait for the current recording or recovery process to finish." : "Choose custom angles and save camera positions as keyframes to create smooth movement. Useful for following a charge or showing an airshot from another angle."; tooltip-footer: "Opens TF2 paused. You decide when to record."; clicked => { root.launch-manual-hlae(); } }
-                Tf2Button { width: 100px; height: 32px; text: "PREVIEW"; label-font-size: 12px; enabled: root.selected-count == 1; tone: Tf2Colors.blu; hover-tone: Tf2Colors.blu-hover; pressed-tone: Tf2Colors.blu-pressed; guide-id: 35; tooltip-id: 1; tooltip-title: "PREVIEW IN TF2"; tooltip-body: root.selected-count != 1 ? "Select exactly one candidate for this action." : "Opens the selected demo in TF2 near this highlight, including your lead-in time. Watch the moment before deciding what to record."; tooltip-footer: "Previewing does not start recording."; clicked => { root.preview-selected(); } }
-                Tf2Button { width: 145px; height: 32px; text: "RECORD SELECTED"; label-font-size: 12px; enabled: root.selected-count > 0 && root.recording-ready; tone: Tf2Colors.red; hover-tone: Tf2Colors.red-hover; pressed-tone: Tf2Colors.red-pressed; guide-id: 37; tooltip-id: 3; tooltip-title: "RECORD SELECTED"; tooltip-body: root.selected-count == 0 ? "Select one or more candidates to record." : !root.recording-ready ? "Wait for the current recording or recovery process to finish." : "Automatically records your selected candidates using your Recording Settings: format, FPS, HUD, graphics and output folder."; tooltip-footer: "Change these in Recording Settings."; clicked => { root.record-selected(); } }
+                Tf2Button { width: 150px; height: 32px; text: "MANUAL CAMERA"; label-font-size: 12px; enabled: root.selected-count == 1 && root.recording-ready; tone: Tf2Colors.blu; hover-tone: Tf2Colors.blu-hover; pressed-tone: Tf2Colors.blu-pressed; guide-id: 36; tooltip-id: 2; tooltip-title: "MANUAL CAMERA (MIRV)"; tooltip-body: root.selected-count != 1 ? "Select exactly one candidate for this action." : !root.recording-ready ? "Wait for the current recording or recovery process to finish." : "Choose custom angles and save camera positions as keyframes to create smooth movement. Useful for following a charge or showing an airshot from another angle."; tooltip-footer: "Opens TF2 paused. You decide when to record."; clicked => { root.launch-manual-hlae(); } }
+                if !root.batch-stoppable : Tf2Button { width: 145px; height: 32px; text: "RECORD SELECTED"; label-font-size: 12px; enabled: root.selected-count > 0 && root.recording-ready; tone: Tf2Colors.red; hover-tone: Tf2Colors.red-hover; pressed-tone: Tf2Colors.red-pressed; guide-id: 37; tooltip-id: 3; tooltip-title: "RECORD SELECTED"; tooltip-body: root.selected-count == 0 ? "Select one or more candidates to record." : !root.recording-ready ? "Wait for the current recording or recovery process to finish." : "Automatically records your selected candidates using your Recording Settings: format, FPS, HUD, graphics and output folder."; tooltip-footer: "Change these in Recording Settings."; clicked => { root.record-selected(); } }
+                if root.batch-stoppable : Tf2Button { width: 145px; height: 32px; text: root.stop-pending ? "STOP REQUESTED" : "STOP AFTER CLIP"; enabled: !root.stop-pending; label-font-size: 12px; tone: Tf2Colors.red; hover-tone: Tf2Colors.red-hover; pressed-tone: Tf2Colors.red-pressed; tooltip-id: 390; tooltip-title: "STOP AFTER CLIP"; tooltip-body: "Finish the current clip and stop the batch before the next recording."; clicked => { root.stop-after-clip(); } }
             }
             if root.compact : RecordingPadding { guide-id: 17; lead <=> root.lead-seconds; tail <=> root.outro-seconds; }
             if root.compact && (root.candidate-filters-open || (root.guide-open && (root.guide-step == 15 || root.guide-step == 38 || root.guide-step == 48))) : Tf2Panel {
@@ -1230,24 +1711,71 @@ export component AppWindow inherits Window {
             if !root.compact : HorizontalLayout {
                 height: 40px; spacing: 7px;
                 Tf2Button { width: 170px; text: root.all-visible-selected ? "DESELECT ALL" : "SELECT ALL"; tone: Tf2Colors.gold; hover-tone: Tf2Colors.gold-hover; pressed-tone: Tf2Colors.gold-pressed; clicked => { root.select-all-visible(); } }
-                Tf2Button { width: 190px; text: "PREVIEW IN TF2"; enabled: root.selected-count == 1; tone: Tf2Colors.blu; hover-tone: Tf2Colors.blu-hover; pressed-tone: Tf2Colors.blu-pressed; guide-id: 35; tooltip-id: 1; tooltip-title: "PREVIEW IN TF2"; tooltip-body: root.selected-count != 1 ? "Select exactly one candidate for this action." : "Opens the selected demo in TF2 near this highlight, including your lead-in time. Watch the moment before deciding what to record."; tooltip-footer: "Previewing does not start recording."; clicked => { root.preview-selected(); } }
-                Tf2Button { width: 225px; text: "MANUAL CAMERA (MIRV)"; label-font-size: 14px; enabled: root.selected-count == 1 && root.recording-ready; tone: Tf2Colors.gold; hover-tone: Tf2Colors.gold-hover; pressed-tone: Tf2Colors.gold-pressed; guide-id: 36; tooltip-id: 2; tooltip-title: "MANUAL CAMERA (MIRV)"; tooltip-body: root.selected-count != 1 ? "Select exactly one candidate for this action." : !root.recording-ready ? "Wait for the current recording or recovery process to finish." : "Choose custom angles and save camera positions as keyframes to create smooth movement. Useful for following a charge or showing an airshot from another angle."; tooltip-footer: "Opens TF2 paused. You decide when to record."; clicked => { root.launch-manual-hlae(); } }
+                Tf2Button { width: 225px; text: "MANUAL CAMERA (MIRV)"; label-font-size: 14px; enabled: root.selected-count == 1 && root.recording-ready; tone: Tf2Colors.blu; hover-tone: Tf2Colors.blu-hover; pressed-tone: Tf2Colors.blu-pressed; guide-id: 36; tooltip-id: 2; tooltip-title: "MANUAL CAMERA (MIRV)"; tooltip-body: root.selected-count != 1 ? "Select exactly one candidate for this action." : !root.recording-ready ? "Wait for the current recording or recovery process to finish." : "Choose custom angles and save camera positions as keyframes to create smooth movement. Useful for following a charge or showing an airshot from another angle."; tooltip-footer: "Opens TF2 paused. You decide when to record."; clicked => { root.launch-manual-hlae(); } }
                 Tf2Button { width: 34px; text: "?"; clicked => {
                     root.help-dialog-title = "Manual Camera (MIRV)";
                     root.help-dialog-body = "MIRV provides HLAE’s camera and recording controls in TF2.\n\nChoose your own angles, save positions as keyframes, and create smooth movement between them. Try following a charge or viewing an airshot from another angle.\n\nOpen one candidate paused, set up the camera, preview the movement, then record. A keyframe saves a camera position at a moment in the demo.";
                     root.help-dialog-compact = false; root.help-dialog-open = true; Tf2Tooltips.visible = false;
                 } }
-                Tf2Button { width: 205px; text: "RECORD SELECTED"; enabled: root.selected-count > 0 && root.recording-ready; tone: Tf2Colors.red; hover-tone: Tf2Colors.red-hover; pressed-tone: Tf2Colors.red-pressed; guide-id: 37; tooltip-id: 3; tooltip-title: "RECORD SELECTED"; tooltip-body: root.selected-count == 0 ? "Select one or more candidates to record." : !root.recording-ready ? "Wait for the current recording or recovery process to finish." : "Automatically records your selected candidates using your Recording Settings: format, FPS, HUD, graphics and output folder."; tooltip-footer: "Change these in Recording Settings."; clicked => { root.record-selected(); } }
+                if !root.batch-stoppable : Tf2Button { width: 205px; text: "RECORD SELECTED"; enabled: root.selected-count > 0 && root.recording-ready; tone: Tf2Colors.red; hover-tone: Tf2Colors.red-hover; pressed-tone: Tf2Colors.red-pressed; guide-id: 37; tooltip-id: 3; tooltip-title: "RECORD SELECTED"; tooltip-body: root.selected-count == 0 ? "Select one or more candidates to record." : !root.recording-ready ? "Wait for the current recording or recovery process to finish." : "Automatically records your selected candidates using your Recording Settings: format, FPS, HUD, graphics and output folder."; tooltip-footer: "Change these in Recording Settings."; clicked => { root.record-selected(); } }
+                if root.batch-stoppable : Tf2Button { width: 205px; height: 32px; text: root.stop-pending ? "STOP REQUESTED" : "STOP AFTER CLIP"; enabled: !root.stop-pending; label-font-size: 12px; tone: Tf2Colors.red; hover-tone: Tf2Colors.red-hover; pressed-tone: Tf2Colors.red-pressed; tooltip-id: 390; tooltip-title: "STOP AFTER CLIP"; tooltip-body: "Finish the current clip and stop the batch before the next recording."; clicked => { root.stop-after-clip(); } }
                 Tf2Button { width: 145px; text: "VIEW DETAILS"; enabled: root.selected-count == 1; tooltip-id: 4; tooltip-title: "VIEW DETAILS"; tooltip-body: root.selected-count != 1 ? "Select exactly one candidate for this action." : "Inspect the selected candidate’s kills, score breakdown, tags and source demo."; tooltip-footer: "Select one candidate to view its details."; clicked => { root.view-selected-details(); } }
                 Rectangle { horizontal-stretch: 1; } Tf2Body { text: root.selected-count + " SELECTED"; color: Tf2Colors.muted; }
             }
-            CandidateTable { vertical-stretch: 1; rows: root.candidate-rows; compact: root.compact; tags-width-px: root.candidate-tags-width; horizontal-offset <=> root.candidate-horizontal-offset; drag(index, delta, selecting, additive) => { root.drag-select-candidates(index, delta, selecting, additive); } selection-done => { root.selection-changed(); } }
+            HorizontalLayout {
+                vertical-stretch: 1; spacing: 8px;
+                CandidateTable { horizontal-stretch: 1; footer-height: root.graph-footer-height; expanded: root.graphs-open; toggle-graphs => { root.graphs-open = !root.graphs-open; } play(index) => { root.preview-row(index); } vertical-stretch: 1; rows: root.candidate-rows; compact: root.compact; tags-width-px: root.candidate-tags-width; horizontal-offset <=> root.candidate-horizontal-offset; drag(start, target, selecting, additive) => { root.drag-select-candidates(start, target, selecting, additive); } selection-done => { root.selection-changed(); } }
+                if root.docked : MotionPanel {
+                    visible: !root.graphs-open;
+                    width: Math.min(575px, root.width * 0.36); data: root.motion;
+                    title: root.preview-timeline.headline; tags: root.preview-timeline.tags; score: root.preview-timeline.score; detail: root.preview-timeline.detail;
+                    tick <=> root.inspected-tick;
+                    curve(v,hp,w,h) => { return root.motion-curve(v,hp,w,h); }
+                    inspect(v,t,w,h) => { return root.inspect-motion(v,t,w,h); }
+                }
+            }
+            // Reserve the strip so selecting a row cannot repaginate the table.
+            if !root.compact || !root.candidate-filters-open : Rectangle {
+                height: root.detail-height + (root.compact ? 68px : 76px);
+                if root.selected-count == 1 && root.preview-timeline.cues.length > 0 : CueStrip {
+                    width: parent.width;
+                    bounds: root.timeline-bounds(root.preview-timeline.cues[0].tick, root.preview-timeline.cues[root.preview-timeline.cues.length - 1].tick, root.lead-seconds, root.outro-seconds);
+                    has-samples: root.motion.count > 0;
+                    reading: root.motion-reading(root.motion.version, root.inspected-tick);
+                    cursor <=> root.selected-marker; detail-height: root.detail-height;
+                    inspected <=> root.inspected-tick; info: root.preview-timeline; lead: root.lead-seconds; tail: root.outro-seconds; compact: root.compact;
+                }
+                if root.selected-count != 1 || root.preview-timeline.cues.length == 0 : Tf2Panel {
+                    width: parent.width; height: parent.height;
+                    HorizontalLayout {
+                        padding-left: 14px; spacing: 16px;
+                        Tf2Heading { text: "CLIP TIMELINE"; font-size: 14px; }
+                        Tf2Body {
+                            color: Tf2Colors.muted; horizontal-stretch: 1;
+                            text: root.selected-count == 1 ? "No visible cue ticks for this selection." : "Select one row to inspect its cues. Use any play icon to preview in TF2.";
+                        }
+                    }
+                }
+            }
             HorizontalLayout {
                 height: 21px;
                 Tf2Body { text: root.candidate-summary; color: Tf2Colors.muted; font-size: root.compact ? 11px : 13px; wrap: word-wrap; }
             }
         }
 
+        if root.selected-page == 1 && root.has-export && root.can-graph && root.graphs-open : Rectangle {
+            x: 0px; y: root.header-height; width: root.width; height: root.height - self.y - root.detail-height - root.graph-footer-height - (root.compact ? 108px : 127px);
+            background: #171816;
+            TouchArea {}
+            MotionPanel {
+                x: root.compact ? 9px : 14px; y: self.x; width: parent.width - self.x * 2; height: parent.height - self.y - 5px;
+                data: root.motion; expanded: true;
+                title: root.preview-timeline.headline; tags: root.preview-timeline.tags; score: root.preview-timeline.score; detail: root.preview-timeline.detail;
+                tick <=> root.inspected-tick;
+                curve(v,hp,w,h) => { return root.motion-curve(v,hp,w,h); }
+                inspect(v,t,w,h) => { return root.inspect-motion(v,t,w,h); }
+            }
+        }
         if root.selected-page == 2 && root.has-export : VerticalLayout {
             x: (0px * root.guided-scale);
             y: root.header-height;
@@ -1284,19 +1812,27 @@ export component AppWindow inherits Window {
                 }
             }
             recording-content := Rectangle {
-                height: root.recording-body-height * 1px * root.guided-scale;
+                height: Math.min(root.recording-body-height * 1px * root.guided-scale, root.height - root.header-height - 86px * root.guided-scale);
                 settings-content := Rectangle {
                     width: recording-content.width;
                     height: recording-content.height;
-                    if root.recording-settings-section == 0 : RecordingCard { ui-scale: root.guided-scale;
+                    if root.recording-settings-section == 0 : ScrollView {
+                        width: parent.width; height: parent.height;
+                        horizontal-scrollbar-policy: always-off;
+                        viewport-width: self.visible-width;
+                        viewport-height: 395px * root.guided-scale;
+                        RecordingCard { ui-scale: root.guided-scale;
                         x: (0px * root.guided-scale);
                         y: (0px * root.guided-scale);
                         width: parent.width;
-                        height: parent.height;
+                        height: 395px * root.guided-scale;
                         number: "1";
                         heading: "Paths & output";
                         description: "Choose the tools, output folder, format and frame rate.";
+                        VerticalLayout {
+                        spacing: 8px * root.guided-scale;
                         HorizontalLayout {
+                            height: 204px * root.guided-scale;
                             spacing: (18px * root.guided-scale);
                             RecordingGroup { guide-id: 19; box-height: 204px * root.guided-scale;
  VerticalLayout {
@@ -1445,6 +1981,28 @@ export component AppWindow inherits Window {
                                 }
                             }
 }
+                        }
+                        RecordingGroup {
+                            box-height: 114px * root.guided-scale;
+                            VerticalLayout {
+                                padding: 8px * root.guided-scale; spacing: 5px * root.guided-scale;
+                                Tf2Heading { text: "Batch Recording Settings"; font-size: 14px * root.guided-scale; height: 20px * root.guided-scale; }
+                                HorizontalLayout {
+                                    height: 50px * root.guided-scale; spacing: 16px * root.guided-scale;
+                                    SettingField { ui-scale: root.guided-scale; label: "Batch launch options · Optional"; horizontal-stretch: 1;
+                                        Tf2LineEdit { width: parent.width; height: 30px * root.guided-scale; text-size: 14px * root.guided-scale; text <=> root.batch-launch-options; placeholder: "e.g. -nojoy -threads 4"; }
+                                    }
+                                    SettingField { ui-scale: root.guided-scale; label: "Organize clips by"; horizontal-stretch: 1;
+                                        Tf2ComboBox { width: parent.width; height: 30px * root.guided-scale; text-size: 14px * root.guided-scale; model: ["Primary tag", "Unique victims"]; current-value <=> root.batch-grouping; }
+                                    }
+                                    SettingField { ui-scale: root.guided-scale; label: "File names"; horizontal-stretch: 1;
+                                        Tf2ComboBox { width: parent.width; height: 30px * root.guided-scale; text-size: 14px * root.guided-scale; model: ["Current names", "Short names + recording ID"]; current-value <=> root.batch-naming; }
+                                    }
+                                }
+                                Tf2Body { text: root.batch-example; color: root.recording-save-status == "INVALID BATCH OPTIONS" ? #ff977c : #8ab3cd; font-size: 13px * root.guided-scale; overflow: elide; }
+                            }
+                        }
+                        }
                         }
                     }
                     if root.recording-settings-section == 1 : RecordingCard { ui-scale: root.guided-scale;
@@ -1959,7 +2517,7 @@ export component AppWindow inherits Window {
                         Rectangle { vertical-stretch: 1; }
                     }
                 }
-                Tf2Panel { VerticalLayout { padding: root.compact ? 7px : 10px; spacing: 6px; Tf2Heading { height: 22px; text: "BATCH LOG"; font-size: root.compact ? 13px : 17px; } PagedText { text: root.log-text; follow-latest: true; vertical-stretch: 1; } } }
+                Tf2Panel { VerticalLayout { padding: root.compact ? 7px : 10px; spacing: 6px; Tf2Heading { height: 22px; text: "BATCH LOG"; font-size: root.compact ? 13px : 17px; } LiveLog { text: root.log-text; vertical-stretch: 1; } } }
             }
             HorizontalLayout { height: 34px; spacing: 12px; Tf2Body { width: 50%; text: root.status-text; color: #8ab3cd; font-size: root.compact ? 11px : 12px; wrap: word-wrap; vertical-alignment: center; } Tf2Body { width: 50%; text: root.resource-plan-text; color: Tf2Colors.muted; font-size: root.compact ? 11px : 12px; wrap: word-wrap; horizontal-alignment: right; vertical-alignment: center; } }
         }

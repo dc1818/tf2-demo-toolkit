@@ -30,7 +30,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: macos-15-intel
             target: x86_64-apple-darwin
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     env:
@@ -78,8 +78,11 @@ jobs:
           $installDir = Join-Path $env:RUNNER_TEMP 'Toolkit installation test'
           $install = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"" -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
-          foreach ($file in @('TF2_Demo_Toolkit.exe', 'export_all.exe', 'recording_resources_archive')) {
+          foreach ($file in @('TF2_Demo_Toolkit.exe', 'export_all.exe', 'recording_resources_archive', 'Tools/probe_crossbow.exe', 'Tools/director-edit-preview.md', 'BUILD.txt')) {
             if (!(Test-Path (Join-Path $installDir $file))) { throw "Installer omitted $file" }
+          }
+          if (!(Select-String -Path (Join-Path $installDir 'BUILD.txt') -SimpleMatch $env:GITHUB_SHA -Quiet)) {
+            throw "Installed build does not match the release commit"
           }
       - uses: actions/upload-artifact@v4
         with:
@@ -110,7 +113,7 @@ jobs:
           COMMIT: ${{ github.sha }}
         shell: bash
         run: |
-          for attempt in $(seq 1 60); do
+          for attempt in $(seq 1 180); do
             state=$(gh api "repos/$REPOSITORY/actions/runs?head_sha=$COMMIT&event=push&per_page=100" --jq '.workflow_runs | map(select(.name == "Rust workspace")) | sort_by(.id) | last | .conclusion // .status // "missing"')
             case "$state" in
               success) exit 0 ;;
@@ -148,6 +151,8 @@ jobs:
           - **Windows x64:** download **TF2-Demo-Toolkit-Windows-x64-Setup.exe** and run it. The installer includes Toolkit with integrated Director, the parser, and recording assets. A portable ZIP is also available; extract it completely.
           - **macOS:** choose **arm64** for Apple Silicon or **x64** for Intel, unzip, and open the app. These beta builds are ad-hoc signed, not Apple-notarized; macOS may require approval in Privacy & Security.
           - **Linux x64:** extract the tar.gz and run `./TF2_Demo_Toolkit.sh`. Requires glibc 2.35+ (Ubuntu 22.04 or newer or equivalent), a graphical X11/Wayland desktop, and system graphics drivers. Runtime libraries are included; no compiler is needed.
+
+          This beta includes candidate graphs and cue navigation, parser progress estimates, batch recording settings, Stop After Clip and Director keyframe editing. Existing naming and folder defaults are preserved. Try camera edits on a copy of your path. Live HLAE recording and recovery still need broader testing.
 
           HLAE recording is Windows-only. TF2, HLAE, and FFmpeg are separate recording requirements. Download a package above rather than GitHub's automatically generated source-code archives.
 

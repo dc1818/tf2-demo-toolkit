@@ -1,5 +1,8 @@
+pub(crate) mod progress;
+use progress::PhaseProgress;
 use crate::{
     analyzer::analyze_export_in_current_pool,
+    events_txt,
     models::{Candidate, DemoJob},
     preflight::{disk_space_for, format_bytes, format_duration, require_disk_space},
     scheduler::{largest_first, PerformanceProfile, ResourcePlan, RuntimeGovernor, RuntimeGovernorStats},
@@ -13,12 +16,12 @@ use serde_json::json;
 use std::{
     any::Any,
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     panic::{catch_unwind, AssertUnwindSafe},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     thread,
@@ -360,11 +363,14 @@ pub fn run_batch(
     let benchmark = root.join("benchmark");
     fs::create_dir_all(&benchmark)?;
     fs::write(root.join("LOAD_THIS_FOLDER.txt"), "Demo Toolkit parsed export\n\nIn Demo Toolkit, click Load previously parsed export and select THIS folder.\nKeep the entire folder and its contents together.\nDo not select the outer Demo Toolkit Exports folder.\nThe candidate list is available after parsing and analysis finish.\n")?;
-    let log = Arc::new(Mutex::new(File::create(benchmark.join("batch_run.log"))?));
-    let emit = |message: String| {
-        let _ = writeln!(log.lock(), "{message}");
-        sink(ProgressEvent::Log(message));
-    };
+    let log = Mutex::new(File::create(benchmark.join("batch_run.log"))?);
+    let sink: ProgressSink = Arc::new(move |event| {
+        if let ProgressEvent::Log(message) = &event {
+            let _ = writeln!(log.lock(), "{message}");
+        }
+        sink(event);
+    });
+    let emit = |message: String| sink(ProgressEvent::Log(message));
     let governor = Arc::new(RuntimeGovernor::new(
         performance_profile,
         plan.reserved_memory_bytes,
@@ -390,11 +396,11 @@ pub fn run_batch(
     let parse_weight = if estimated_total == 0 { 0.5 } else {
         (preflight.estimated_parse_seconds as f32 / estimated_total as f32).clamp(0.05, 0.95)
     };
-    let parse_completed = AtomicUsize::new(0);
-    let parse_completed_bytes = AtomicU64::new(0);
     let total = jobs.len();
     let total_parse_bytes: u64 = jobs.iter().map(|job| job.source_bytes).sum();
     let parse_started = Instant::now();
+    let parsing = PhaseProgress::new(&sink, 1, parse_weight, total, total_parse_bytes,
+        preflight.estimated_parse_seconds, analysis_estimate);
     let parse_gate = Arc::new(plan.parser_gate(controller.cancellation_token(), governor.clone()));
     // A shared queue keeps every Rayon thread supplied with work.  An indexed
     // par_iter can leave its final contiguous chunk assigned to one thread,
@@ -414,19 +420,21 @@ pub fn run_batch(
                 emit(format!("[PARSE {:03}] {} (active {}/{})", job.order, job.demo_path.display(), parse_gate.active(), parse_gate.limit()));
                 let started = Instant::now();
                 let mut command = Command::new(&parser);
-                command.arg(&job.demo_path).arg(&job.export_directory);
+                command.arg(&job.demo_path).arg(&job.export_directory).arg("--sticky-evidence");
                 if high_velocity {
                     command.arg("--high-velocity");
                 }
-                let output = run_command(command, &controller)?;
+                parsing.begin(parse_gate.limit());
+                let output = run_command(command, &controller, |bytes| {
+                    let fraction = bytes as f64 / job.source_bytes.max(1) as f64;
+                    parsing.update(job.order, job.source_bytes, fraction.min(0.999), parse_gate.limit());
+                })?;
                 if !output.status.success() {
                     bail!("parser failed for {}: {}", job.demo_path.display(), String::from_utf8_lossy(&output.stderr));
                 }
                 let elapsed = started.elapsed().as_secs_f64();
                 let output_bytes = directory_size(&job.export_directory);
-                let completed = parse_completed.fetch_add(1, Ordering::SeqCst) + 1;
-                let completed_bytes = parse_completed_bytes.fetch_add(job.source_bytes, Ordering::SeqCst).saturating_add(job.source_bytes);
-                sink(ProgressEvent::Phase { phase: 1, completed, total, fraction: completed_work_fraction(completed_bytes, total_parse_bytes, completed, total) * parse_weight, eta_seconds: estimated_remaining_seconds(completed_bytes, total_parse_bytes, parse_started.elapsed()).map(|remaining| remaining.saturating_add(analysis_estimate)), active_workers: parse_gate.active(), worker_limit: parse_gate.limit() });
+                parsing.update(job.order, job.source_bytes, 1.0, parse_gate.limit());
                 emit(format!("[PARSE {:03}] complete in {:.1}s; {:.1} GiB", job.order, elapsed, output_bytes as f64 / 1_073_741_824.0));
                 Ok(())
             })();
@@ -462,12 +470,14 @@ pub fn run_batch(
         .num_threads(analysis_plan.analysis_worker_ceiling)
         .thread_name(|index| format!("tf2-analysis-{index}"))
         .build()?;
-    let analysis_completed = AtomicUsize::new(0);
-    let analysis_completed_bytes = AtomicU64::new(0);
     let total_analysis_bytes: u64 = jobs.iter().map(|job| job.parsed_bytes).sum();
     let analysis_started = Instant::now();
+    let analyzing = PhaseProgress::new(&sink, 2, parse_weight, total, total_analysis_bytes,
+        analysis_estimate, 0);
     let analysis_gate = Arc::new(analysis_plan.analyzer_gate(controller.cancellation_token(), governor.clone()));
     let analysis_jobs = largest_first(jobs.clone(), true);
+    let import_paths: Vec<_> = jobs.iter().map(|job| job.demo_path.clone()).collect();
+    let bookmark_imports = events_txt::collect(&import_paths);
     let analysis_next = AtomicUsize::new(0);
     let analysis_error = Mutex::new(None::<String>);
     // Dispatcher threads wait on the live-memory gate outside Rayon. Blocking
@@ -484,11 +494,10 @@ pub fn run_batch(
             let analysis_jobs = &analysis_jobs;
             let analysis_next = &analysis_next;
             let analysis_error = &analysis_error;
-            let analysis_completed = &analysis_completed;
-            let analysis_completed_bytes = &analysis_completed_bytes;
+            let analyzing = &analyzing;
             let controller = &controller;
-            let sink = &sink;
             let emit = &emit;
+            let bookmark_imports = &bookmark_imports;
             let item_schema = item_schema.as_deref();
             scope.spawn(move || loop {
                 if controller.is_cancelled() { break; }
@@ -499,17 +508,21 @@ pub fn run_batch(
                     emit(format!("[ANALYZE {:03}] {} ({:.1} GiB, active {}/{})", job.order, job.demo_path.display(), job.parsed_bytes as f64 / 1_073_741_824.0, analysis_gate.active(), analysis_gate.limit()));
                     let started = Instant::now();
                     let cancellation = controller.cancellation_token();
+                    analyzing.begin(analysis_gate.limit());
+                    let report = |fraction: f64| {
+                        analyzing.update(job.order, job.parsed_bytes, fraction, analysis_gate.limit());
+                    };
                     let candidates = analysis_pool.install(|| analyze_export_in_current_pool(
                         &job.export_directory,
                         item_schema,
+                        (&job.demo_path, &bookmark_imports[job.order - 1]),
                         high_velocity,
                         cancellation.as_ref(),
                         governor.as_ref(),
+                        &report,
                     ))?;
                     let elapsed = started.elapsed().as_secs_f64();
-                    let completed = analysis_completed.fetch_add(1, Ordering::SeqCst) + 1;
-                    let completed_bytes = analysis_completed_bytes.fetch_add(job.parsed_bytes, Ordering::SeqCst).saturating_add(job.parsed_bytes);
-                    sink(ProgressEvent::Phase { phase: 2, completed, total, fraction: (parse_weight + completed_work_fraction(completed_bytes, total_analysis_bytes, completed, total) * (1.0 - parse_weight)).min(0.99), eta_seconds: estimated_remaining_seconds(completed_bytes, total_analysis_bytes, analysis_started.elapsed()), active_workers: analysis_gate.active(), worker_limit: analysis_gate.limit() });
+                    report(1.0);
                     emit(format!("[ANALYZE {:03}] complete in {:.1}s; {} candidates", job.order, elapsed, candidates.len()));
                     Ok(())
                 }));
@@ -565,11 +578,16 @@ pub fn run_batch(
     }) {
         emit(format!("WARNING: completed successfully, but timing calibration history could not be saved: {error}"));
     }
+    emit(format!("[100%] Saved {} candidates from {total} demos", combined.len()));
     sink(ProgressEvent::Complete { export_root: root.clone(), candidates: combined.len() });
     Ok(root)
 }
 
-fn run_command(mut command: Command, controller: &BatchController) -> Result<std::process::Output> {
+fn run_command(
+    mut command: Command,
+    controller: &BatchController,
+    report: impl Fn(u64) + Send,
+) -> Result<std::process::Output> {
     // export_all.exe is a command-line worker, but it is launched behind the
     // Slint GUI.  Prevent every concurrent parser worker from creating its own
     // Windows console window while retaining captured stdout/stderr.
@@ -579,24 +597,48 @@ fn run_command(mut command: Command, controller: &BatchController) -> Result<std
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command.env("TF2_TOOLKIT_PROGRESS", "1").stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn()?;
-    controller.children.lock().push(child.id());
-    loop {
-        if controller.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("cancelled");
+    let stdout = child.stdout.take().context("missing parser progress pipe")?;
+    let mut stderr = child.stderr.take().context("missing parser error pipe")?;
+    let id = child.id();
+    controller.children.lock().push(id);
+    let result = thread::scope(|scope| -> Result<_> {
+        // Drain both streams while polling for cancellation. Waiting for exit
+        // before reading can block a long demo when a pipe fills.
+        scope.spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Some(bytes) = line.strip_prefix("demo_bytes ").and_then(|s| s.parse().ok()) {
+                    report(bytes);
+                }
+            }
+        });
+        let errors = scope.spawn(move || {
+            let mut data = Vec::new();
+            stderr.read_to_end(&mut data).map(|_| data)
+        });
+        loop {
+            if controller.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("cancelled");
+            }
+            if let Some(status) = child.try_wait()? {
+                let stderr = errors.join().map_err(|_| anyhow::anyhow!("parser error reader failed"))??;
+                return Ok(std::process::Output { status, stdout: Vec::new(), stderr });
+            }
+            thread::sleep(Duration::from_millis(100));
         }
-        if child.try_wait()?.is_some() {
-            controller.children.lock().retain(|pid| *pid != child.id());
-            return child.wait_with_output().map_err(Into::into);
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
+    });
+    controller.children.lock().retain(|pid| *pid != id);
+    result
 }
 
 fn locate_exporter() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = std::env::var_os("TF2_TEST_EXPORTER") {
+        return Ok(path.into());
+    }
     let executable = std::env::current_exe()?;
     let directory = executable.parent().context("application directory is unavailable")?;
     let name = if cfg!(windows) { "export_all.exe" } else { "export_all" };
@@ -612,10 +654,18 @@ fn locate_exporter() -> Result<PathBuf> {
 
 fn combine_candidates(root: &Path, jobs: &[DemoJob]) -> Result<Vec<Candidate>> {
     let mut combined = Vec::new();
+    let mut bookmark_reports = Vec::new();
     for job in jobs {
         let path = job.export_directory.join("frag_candidates.ndjson");
         if !path.is_file() {
             continue;
+        }
+        if let Ok(bytes) = fs::read(job.export_directory.join("frag_summary.json")) {
+            if let Ok(mut summary) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if let Some(report) = summary.as_object_mut().and_then(|summary| summary.remove("events_txt_import")) {
+                    bookmark_reports.push(report);
+                }
+            }
         }
         for line in BufReader::new(File::open(path)?).lines() {
             let line = line?;
@@ -641,7 +691,15 @@ fn combine_candidates(root: &Path, jobs: &[DemoJob]) -> Result<Vec<Candidate>> {
         serde_json::to_writer(&mut output, candidate)?;
         output.write_all(b"\n")?;
     }
-    fs::write(root.join("frag_summary.json"), serde_json::to_vec_pretty(&json!({"candidate_count":combined.len(),"demo_count":jobs.len(),"backend":"rust"}))?)?;
+    let mut summary = json!({"candidate_count":combined.len(),"demo_count":jobs.len(),"backend":"rust"});
+    if !bookmark_reports.is_empty() {
+        if jobs.len() == 1 {
+            summary["events_txt_import"] = bookmark_reports.pop().unwrap();
+        } else {
+            summary["events_txt_imports"] = json!(bookmark_reports);
+        }
+    }
+    fs::write(root.join("frag_summary.json"), serde_json::to_vec_pretty(&summary)?)?;
     Ok(combined)
 }
 
@@ -730,8 +788,12 @@ fn write_summary(
 }
 
 fn timing_history_path() -> PathBuf {
-    crate::paths::data_root()
-        .join("preflight_timing_history.ndjson")
+    // Debug exports run much slower than optimized builds. Keep their calibration separate.
+    crate::paths::data_root().join(if cfg!(debug_assertions) {
+        "preflight_timing_history_debug.ndjson"
+    } else {
+        "preflight_timing_history.ndjson"
+    })
 }
 
 fn timing_history() -> Vec<TimingSample> {
@@ -836,10 +898,67 @@ fn sanitize(value: &str) -> String {
 mod preflight_tests {
     use super::*;
 
+    #[test]
+    #[ignore = "requires TF2_TEST_DEMOS, TF2_TEST_EXPORTER and TF2_TEST_OUTPUT"]
+    fn live_batch_progress_with_both_velocity_settings() {
+        let demos: Vec<_> = std::env::split_paths(&std::env::var_os("TF2_TEST_DEMOS").unwrap()).collect();
+        let output = PathBuf::from(std::env::var_os("TF2_TEST_OUTPUT").unwrap());
+        let profile = if std::env::var_os("TF2_TEST_LOW").is_some() {
+            PerformanceProfile::Low
+        } else { PerformanceProfile::Medium };
+        for velocity in [false, true] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let captured = events.clone();
+            let sink: ProgressSink = Arc::new(move |event| {
+                if let ProgressEvent::Log(message) = &event { eprintln!("{message}"); }
+                captured.lock().push(event);
+            });
+            let export = run_batch(demos.clone(), output.clone(), None, profile,
+                velocity, BatchController::new(), sink).unwrap();
+            let events = events.lock();
+            let mut previous = 0.0;
+            let mut measured = [false; 2];
+            for event in events.iter() {
+                if let ProgressEvent::Phase { phase, completed, fraction, eta_seconds, .. } = event {
+                    assert!(*fraction >= previous && *fraction < 1.0);
+                    if *completed == 0 && *fraction > previous && eta_seconds.is_some() {
+                        measured[(*phase - 1) as usize] = true;
+                    }
+                    previous = *fraction;
+                }
+            }
+            assert_eq!(measured, [true,true]);
+            assert!(matches!(events.last(), Some(ProgressEvent::Complete { .. })));
+            let log = fs::read_to_string(export.join("benchmark/batch_run.log")).unwrap();
+            assert!(log.contains("left") && log.contains("[100%]"));
+        }
+    }
+
     fn demo_jobs(sizes: &[u64]) -> Vec<DemoJob> {
         sizes.iter().enumerate().map(|(order, &source_bytes)| DemoJob {
             order, demo_path: PathBuf::new(), export_directory: PathBuf::new(), source_bytes, parsed_bytes: 0,
         }).collect()
+    }
+
+    #[test]
+    fn combined_output_keeps_bookmark_diagnostics_for_each_demo() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("a16-combine-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let mut jobs = demo_jobs(&[1, 1]);
+        for (index, job) in jobs.iter_mut().enumerate() {
+            job.export_directory = if index == 0 { root.clone() } else { root.join("second") };
+            fs::create_dir_all(&job.export_directory).unwrap();
+            fs::write(job.export_directory.join("frag_candidates.ndjson"), "").unwrap();
+            fs::write(job.export_directory.join("frag_summary.json"),
+                json!({"events_txt_import":{"imported":index + 1}}).to_string()).unwrap();
+        }
+        let summary = || serde_json::from_slice::<serde_json::Value>(&fs::read(root.join("frag_summary.json")).unwrap()).unwrap();
+        combine_candidates(&root, &jobs[..1]).unwrap();
+        assert_eq!(summary()["events_txt_import"]["imported"], 1);
+        combine_candidates(&root, &jobs).unwrap();
+        assert_eq!(summary()["events_txt_imports"], json!([{"imported":1},{"imported":2}]));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

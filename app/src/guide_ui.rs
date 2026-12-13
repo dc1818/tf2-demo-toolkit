@@ -101,7 +101,7 @@ fn update_gate(ui: &AppWindow, state: &SharedState) {
         13 if no_candidates => (false, "This export has no candidates. Go Back to choose other demos, or pause the guide in Options."),
         16 if no_visible => (false, "No rows match. Clear the search or relax Filters before selecting a candidate."),
         16 if ui.get_selected_count() == 0 => (false, "Select a candidate row to continue. View Details is optional."),
-        35 | 36 if ui.get_selected_count() != 1 => (true, "This action needs exactly one selected candidate."),
+        36 if ui.get_selected_count() != 1 => (true, "This action needs exactly one selected candidate."),
         37 if ui.get_selected_count() == 0 => (true, "Select one or more rows before recording."),
         _ => (true, ""),
     };

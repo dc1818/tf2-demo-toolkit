@@ -2,6 +2,9 @@ use crate::{
     models::{AppSettings, Candidate},
     preflight::{disk_space_for, format_bytes, require_disk_space},
 };
+mod image_sequence;
+mod cooperative_stop;
+pub use cooperative_stop::request_batch_stop;
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use parking_lot::Mutex;
@@ -33,6 +36,7 @@ use zip::ZipArchive;
 #[derive(Clone, Copy, PartialEq)]
 enum ConfigPhase { Original, Applying, Recording, Restoring, Restored, Attention }
 static CONFIG_PHASE: Mutex<ConfigPhase> = Mutex::new(ConfigPhase::Original);
+static RECORDING_INDEX_WRITER: Mutex<()> = Mutex::new(());
 
 pub fn session_status(system: &mut sysinfo::System) -> (String, String, bool) {
     system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true,
@@ -417,6 +421,7 @@ struct StoredRecordingManifest {
     output_format: String,
     ffmpeg_executable: PathBuf,
     game_directory: PathBuf,
+    image_completion_version: Option<u32>,
     encoding: Option<StoredMp4Encoding>,
     avi_encoding: Option<StoredAviEncoding>,
     dnxhr_encoding: Option<StoredDnxhrEncoding>,
@@ -865,6 +870,8 @@ pub fn estimate_recording_space(
     if candidates.is_empty() {
         bail!("select one or more candidates");
     }
+    crate::output_plan::options(&settings.batch_launch_options)
+        .context("invalid batch launch options")?;
     if settings.recording_output_directory.as_os_str().is_empty() {
         bail!("choose a recording output location");
     }
@@ -906,7 +913,9 @@ pub fn estimate_recording_space(
     let mut frame_count = 0u64;
     let mut final_output_bytes = 0u64;
     let mut largest_encoded_working_clip = 0u64;
-    for candidate in candidates {
+    let mut clip_count = 0;
+    for (_, candidate) in unique_recording_candidates(candidates.iter().enumerate()) {
+        clip_count += 1;
         let (start, end) = clip_window(candidate, settings);
         let seconds = (end - start).max(1) as f64 / 66.666_666_7;
         let frames = (seconds * fps as f64).ceil().max(1.0) as u64;
@@ -923,7 +932,7 @@ pub fn estimate_recording_space(
                 largest_encoded_working_clip.max(video_bytes.saturating_add(raw_audio_bytes));
         }
     }
-    let metadata_allowance = 32 * 1024 * 1024 + candidates.len() as u64 * 64 * 1024;
+    let metadata_allowance = 32 * 1024 * 1024 + clip_count as u64 * 64 * 1024;
     let peak_working_bytes = final_output_bytes
         .saturating_add(largest_encoded_working_clip)
         .saturating_add(metadata_allowance);
@@ -931,7 +940,7 @@ pub fn estimate_recording_space(
     let required_free_bytes = peak_working_bytes.saturating_add(safety_headroom_bytes);
     let disk = disk_space_for(&settings.recording_output_directory)?;
     Ok(RecordingSpaceEstimate {
-        clip_count: candidates.len(),
+        clip_count,
         duration_seconds,
         frame_count,
         final_output_bytes,
@@ -1055,7 +1064,7 @@ struct RecordingProfileSession {
     temporary_paths: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct RecordingEntry {
     pub recording_key: String,
@@ -1075,6 +1084,100 @@ pub struct RecordingIndex {
     entries: HashMap<String, RecordingEntry>,
 }
 
+pub struct RecordingReconciliation(Vec<RecordingDiscovery>);
+
+struct RecordingDiscovery {
+    entry: RecordingEntry,
+    expected: Option<RecordingEntry>,
+    aliases: Vec<(String, Option<RecordingEntry>)>,
+    token: String,
+    output: Arc<RecordingOutputStamp>,
+    found_by_name: bool,
+}
+
+struct RecordingOutputStamp(Vec<(PathBuf, OutputFileStamp)>);
+
+#[derive(PartialEq, Eq)]
+struct OutputFileStamp {
+    is_directory: bool,
+    len: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+}
+
+impl OutputFileStamp {
+    fn read(path: &Path) -> io::Result<Self> {
+        let metadata = fs::metadata(path)?;
+        Ok(Self {
+            is_directory: metadata.is_dir(),
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            created: metadata.created().ok(),
+        })
+    }
+}
+
+impl RecordingOutputStamp {
+    fn read(path: &Path) -> Result<Arc<Self>> {
+        let mut files = Vec::new();
+        for entry in WalkDir::new(path).max_depth(3) {
+            let path = entry?.into_path();
+            let stamp = OutputFileStamp::read(&path)?;
+            files.push((path, stamp));
+        }
+        Ok(Arc::new(Self(files)))
+    }
+
+    fn is_current(&self) -> bool {
+        self.0
+            .iter()
+            .all(|(path, stamp)| OutputFileStamp::read(path).is_ok_and(|current| current == *stamp))
+    }
+}
+
+/// One immutable view for the table, prompt count, and Yes/No batch selection.
+/// Recheck indexed artifacts when the action starts: cached UI flags can outlive
+/// a video that the user deleted or moved outside the application.
+pub struct RecordingSelection {
+    pub recorded: Vec<bool>,
+    selected: Vec<(Candidate, bool)>,
+}
+
+fn unique_recording_candidates<'a>(
+    candidates: impl Iterator<Item = (usize, &'a Candidate)> + 'a,
+) -> impl Iterator<Item = (usize, &'a Candidate)> + 'a {
+    let mut seen = HashMap::<(&str, &str), Vec<&Candidate>>::new();
+    candidates.filter(move |(_, candidate)| {
+        // IDs can repeat in legacy exports. Compare the full row within each
+        // ID and source demo to preserve different perspectives and evidence.
+        let matching_ids = seen
+            .entry((&candidate.source_demo, &candidate.candidate_id))
+            .or_default();
+        if matching_ids.contains(candidate) {
+            return false;
+        }
+        matching_ids.push(candidate);
+        true
+    })
+}
+
+impl RecordingSelection {
+    pub fn recorded_count(&self) -> usize {
+        self.selected.iter().filter(|(_, recorded)| *recorded).count()
+    }
+
+    pub fn candidates(&self, skip_recorded: bool) -> Vec<Candidate> {
+        self.selected.iter()
+            .filter(|(_, recorded)| !skip_recorded || !*recorded)
+            .map(|(candidate, _)| candidate.clone())
+            .collect()
+    }
+
+    pub fn same_selected_recordings(&self, other: &Self) -> bool {
+        self.selected == other.selected
+    }
+}
+
 impl RecordingIndex {
     pub fn empty() -> Self {
         Self {
@@ -1092,33 +1195,56 @@ impl RecordingIndex {
         )
     }
 
-    fn load_from_path(path: &Path, max_bytes: u64, max_entries: usize) -> Self {
+    pub(super) fn load_from_path(path: &Path, max_bytes: u64, max_entries: usize) -> Self {
+        Self::read_from_path(path, max_bytes, max_entries).0
+    }
+
+    fn read_from_path(path: &Path, max_bytes: u64, max_entries: usize) -> (Self, bool) {
         // A retained or corrupted index must never allocate without a bound or
-        // delay startup indefinitely. A truncated final line is simply ignored.
-        let entries = File::open(path)
-            .ok()
-            .map(|file| BufReader::new(file.take(max_bytes.saturating_add(1))))
-            .into_iter()
-            .flat_map(|reader| reader.lines().map_while(|line| line.ok()))
-            .take(max_entries)
-            .filter_map(|line| serde_json::from_str::<RecordingEntry>(&line).ok())
-            .map(|entry| (entry.recording_key.clone(), entry))
-            .collect();
-        Self {
+        // delay startup indefinitely. A partial read is unsafe for conditional writes.
+        let mut index = Self {
             path: path.to_path_buf(),
-            entries,
+            entries: HashMap::new(),
+        };
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) => return (index, error.kind() == io::ErrorKind::NotFound),
+        };
+        let within_byte_limit = file.metadata().is_ok_and(|metadata| metadata.len() <= max_bytes);
+        let mut lines = BufReader::new(file.take(max_bytes.saturating_add(1))).lines();
+        for line in lines.by_ref().take(max_entries) {
+            let Ok(line) = line else {
+                return (index, false);
+            };
+            if let Ok(entry) = serde_json::from_str::<RecordingEntry>(&line) {
+                index.entries.insert(entry.recording_key.clone(), entry);
+            }
         }
+        (index, within_byte_limit && lines.next().is_none())
     }
 
     /// Fast UI-facing status lookup.  It deliberately does not walk the output directory:
     /// walking it once for every candidate made large exported batches appear to freeze.
     /// A single background reconciliation pass handles outputs that have not yet been indexed.
     pub fn is_recorded_indexed(&self, candidate: &Candidate) -> bool {
-        recording_keys(candidate).into_iter().flatten().any(|key| {
+        let keys = recording_keys(candidate);
+        let expected_token = keys[0].as_deref().map(recording_key_token);
+        keys.iter().flatten().any(|key| {
             self.entries
-                .get(&key)
-                .is_some_and(|entry| output_still_exists(&entry.output_path))
+                .get(key)
+                .is_some_and(|entry| indexed_output_matches(entry, expected_token))
         })
+    }
+
+    pub fn selection_snapshot(&self, candidates: &[Candidate], selected: &[bool]) -> RecordingSelection {
+        let recorded: Vec<_> = candidates.iter().map(|candidate| self.is_recorded_indexed(candidate)).collect();
+        let selected = unique_recording_candidates(
+            candidates.iter().enumerate()
+                .filter(|(index, _)| selected.get(*index).copied().unwrap_or(false)),
+        )
+        .map(|(index, candidate)| (candidate.clone(), recorded[index]))
+        .collect();
+        RecordingSelection { recorded, selected }
     }
 
     /// Existing helper-owned outputs for a candidate. Used only for an
@@ -1126,9 +1252,11 @@ impl RecordingIndex {
     /// has finalized and been indexed successfully.
     fn existing_outputs(&self, candidate: &Candidate) -> Vec<PathBuf> {
         let mut outputs = HashSet::new();
-        for key in recording_keys(candidate).into_iter().flatten() {
-            if let Some(entry) = self.entries.get(&key) {
-                if output_still_exists(&entry.output_path) {
+        let keys = recording_keys(candidate);
+        let expected_token = keys[0].as_deref().map(recording_key_token);
+        for key in keys.iter().flatten() {
+            if let Some(entry) = self.entries.get(key) {
+                if indexed_output_matches(entry, expected_token) {
                     outputs.insert(entry.output_path.clone());
                 }
             }
@@ -1136,79 +1264,185 @@ impl RecordingIndex {
         outputs.into_iter().collect()
     }
 
-    /// Scan a recording directory once and add the outputs whose generated clip base names
-    /// match candidates.  This preserves detection of pre-existing outputs without doing an
-    /// expensive directory walk for every row in the candidate table.
-    pub fn reconcile_output_root(&mut self, candidates: &[Candidate], root: &Path) -> usize {
+    /// Scan once and stage associations from this snapshot without writing the index.
+    pub fn scan_output_root(&self, candidates: &[Candidate], root: &Path) -> RecordingReconciliation {
         if !root.is_dir() {
-            return 0;
+            return RecordingReconciliation(Vec::new());
         }
         let outputs = final_recording_outputs(root);
-        let mut added = 0;
-        for candidate in candidates {
-            if self.is_recorded_indexed(candidate) {
+        let mut discoveries = HashMap::new();
+        let identities: Vec<_> = candidates.iter().map(recording_keys).collect();
+        let mut legacy_by_portable = HashMap::<&str, HashSet<&str>>::new();
+        let mut portable_by_legacy = HashMap::<&str, HashSet<&str>>::new();
+        for [portable, legacy] in &identities {
+            if let (Some(portable), Some(legacy)) = (portable.as_deref(), legacy.as_deref()) {
+                legacy_by_portable.entry(portable).or_default().insert(legacy);
+                portable_by_legacy.entry(legacy).or_default().insert(portable);
+            }
+        }
+
+        for (candidate, [key, legacy]) in candidates.iter().zip(&identities) {
+            let Some(key) = key.as_deref() else {
+                continue;
+            };
+            let token = recording_key_token(key);
+            let aliases = legacy.iter().map(|key| (key.clone(), self.entries.get(key).cloned()));
+            if discoveries.contains_key(key)
+                || std::iter::once(key)
+                    .chain(legacy.as_deref())
+                    .filter_map(|key| self.entries.get(key))
+                    .any(|entry| indexed_output_matches(entry, Some(token)))
+            {
                 continue;
             }
-            let key = match recording_key(candidate) {
-                Ok(key) => key,
-                Err(_) => continue,
-            };
-            let token = recording_key_token(&key);
             let candidate_id = sanitize(&candidate.candidate_id).to_lowercase();
             let old_ticks = format!("t{}-{}", candidate.clip_start_tick, candidate.clip_end_tick);
             if let Some(output) = outputs.iter().find(|path| {
                 let name = recording_output_name(path);
-                name.contains(&format!("__k{token}"))
-                    || (name.contains(&candidate_id) && name.contains(&old_ticks))
+                // Explicit content identity outranks the legacy name/tick fallback.
+                // Otherwise identical candidate IDs in two demos claim each other's clips.
+                recording_token_matches(&name, token).unwrap_or_else(|| {
+                    name.contains(&candidate_id) && name.contains(&old_ticks)
+                })
             }) {
-                if self.register(candidate, output.clone()).is_ok() {
-                    added += 1;
+                if let (Ok(observed), Ok(entry)) = (
+                    RecordingOutputStamp::read(output),
+                    Self::candidate_entry(candidate, output.clone(), None),
+                ) {
+                    if entry.recording_key != key {
+                        continue;
+                    }
+                    discoveries.insert(
+                        key.to_owned(),
+                        RecordingDiscovery {
+                            entry,
+                            expected: self.entries.get(key).cloned(),
+                            aliases: aliases.collect(),
+                            token: token.to_owned(),
+                            output: observed,
+                            found_by_name: true,
+                        },
+                    );
                 }
             }
         }
 
-        let mut missing_fingerprints: HashMap<String, Vec<String>> = HashMap::new();
-        for (key, entry) in &self.entries {
-            if !entry.output_fingerprint.is_empty() && !output_still_exists(&entry.output_path) {
-                missing_fingerprints
-                    .entry(entry.output_fingerprint.clone())
-                    .or_default()
-                    .push(key.clone());
-            }
-        }
-        let mut relocated = Vec::new();
-        if !missing_fingerprints.is_empty() {
+        let mut missing: Vec<_> = self
+            .entries
+            .values()
+            .filter(|entry| {
+                !discoveries.contains_key(&entry.recording_key)
+                    && !entry.output_fingerprint.is_empty()
+                    && !output_still_exists(&entry.output_path)
+            })
+            .collect();
+        if !missing.is_empty() {
+            let mut matching_outputs: HashMap<&str, Vec<(&PathBuf, Arc<RecordingOutputStamp>)>> = missing.iter()
+                .map(|entry| (entry.output_fingerprint.as_str(), Vec::new()))
+                .collect();
             for output in &outputs {
+                let Ok(observed) = RecordingOutputStamp::read(output) else {
+                    continue;
+                };
                 if let Ok(fingerprint) = output_fingerprint(output) {
-                    if let Some(keys) = missing_fingerprints.remove(&fingerprint) {
-                        relocated.extend(keys.into_iter().map(|key| (key, output.clone())));
+                    if let Some(matches) = matching_outputs.get_mut(fingerprint.as_str()) {
+                        matches.push((output, observed));
                     }
                 }
             }
-        }
-        for (key, path) in relocated {
-            if let Some(mut entry) = self.entries.get(&key).cloned() {
-                entry.output_path = path;
-                self.entries.insert(key, entry.clone());
-                let _ = self.append(entry);
+            // When both keys need reconciliation, try their portable association first.
+            missing.sort_by_key(|entry| portable_by_legacy.contains_key(entry.recording_key.as_str()));
+            for previous in missing {
+                let key = previous.recording_key.as_str();
+                let (portable, aliases) = if let Some(portable) = portable_by_legacy.get(key) {
+                    let mut keys = portable.iter().copied();
+                    let (Some(portable_key), None) = (keys.next(), keys.next()) else {
+                        continue;
+                    };
+                    (portable_key, Some(portable))
+                } else {
+                    (key, legacy_by_portable.get(key))
+                };
+                let token = recording_key_token(portable);
+                let aliases: Vec<_> = aliases.into_iter().flatten()
+                    .map(|key| ((*key).to_owned(), self.entries.get(*key).cloned()))
+                    .collect();
+                if aliases.iter().any(|(key, entry)| {
+                    discoveries.contains_key(key)
+                        || entry.as_ref().is_some_and(|entry| indexed_output_matches(entry, Some(token)))
+                }) {
+                    continue;
+                }
+                let mut eligible = matching_outputs[previous.output_fingerprint.as_str()]
+                    .iter()
+                    .filter(|(path, _)| {
+                        recording_token_matches(&recording_output_name(path), token).unwrap_or(true)
+                    });
+                if let (Some((path, observed)), None) = (eligible.next(), eligible.next()) {
+                    let mut entry = previous.clone();
+                    entry.output_path = (*path).clone();
+                    discoveries.insert(
+                        key.to_owned(),
+                        RecordingDiscovery {
+                            entry,
+                            expected: Some(previous.clone()),
+                            aliases,
+                            token: token.to_owned(),
+                            output: observed.clone(),
+                            found_by_name: false,
+                        },
+                    );
+                }
             }
         }
+        RecordingReconciliation(discoveries.into_values().collect())
+    }
+
+    /// The caller holds the current export/output context through this commit.
+    pub fn commit_reconciliation(&mut self, reconciliation: RecordingReconciliation) -> usize {
+        if reconciliation.0.is_empty() {
+            return 0;
+        }
+        let _writer = RECORDING_INDEX_WRITER.lock();
+        let (mut latest, complete) =
+            Self::read_from_path(&self.path, MAX_RECORDING_INDEX_BYTES, MAX_RECORDING_INDEX_ENTRIES);
+        if !complete {
+            return 0;
+        }
+
+        let mut added = 0;
+        for discovery in reconciliation.0 {
+            let key = &discovery.entry.recording_key;
+            let current = latest.entries.get(key);
+            let token = Some(discovery.token.as_str());
+            if current != discovery.expected.as_ref()
+                || current.is_some_and(|entry| indexed_output_matches(entry, token))
+                || discovery.aliases.iter().any(|(key, expected)| {
+                    let current = latest.entries.get(key);
+                    current != expected.as_ref()
+                        || current.is_some_and(|entry| indexed_output_matches(entry, token))
+                })
+                || !discovery.output.is_current()
+                || !indexed_output_matches(&discovery.entry, token)
+            {
+                continue;
+            }
+            if latest.append_entry(discovery.entry).is_ok() && discovery.found_by_name {
+                added += 1;
+            }
+        }
+        *self = latest;
         added
     }
 
-    pub fn merge_missing_entries(&mut self, other: &RecordingIndex) {
-        for (key, entry) in &other.entries {
-            let current_exists = self
-                .entries
-                .get(key)
-                .is_some_and(|current| output_still_exists(&current.output_path));
-            if !current_exists && output_still_exists(&entry.output_path) {
-                self.entries.insert(key.clone(), entry.clone());
-            }
-        }
+    #[cfg(test)]
+    fn reconcile_output_root(&mut self, candidates: &[Candidate], root: &Path) -> usize {
+        let reconciliation = self.scan_output_root(candidates, root);
+        self.commit_reconciliation(reconciliation)
     }
 
-    pub fn register(&mut self, candidate: &Candidate, output: PathBuf) -> Result<()> {
+    #[cfg(test)]
+    fn register(&mut self, candidate: &Candidate, output: PathBuf) -> Result<()> {
         self.register_with_fingerprint(candidate, output, None)
     }
 
@@ -1218,8 +1452,16 @@ impl RecordingIndex {
         output: PathBuf,
         fingerprint: Option<String>,
     ) -> Result<()> {
+        self.store_entry(Self::candidate_entry(candidate, output, fingerprint)?)
+    }
+
+    fn candidate_entry(
+        candidate: &Candidate,
+        output: PathBuf,
+        fingerprint: Option<String>,
+    ) -> Result<RecordingEntry> {
         let key = recording_key(candidate)?;
-        let entry = RecordingEntry {
+        Ok(RecordingEntry {
             recording_key: key,
             candidate_id: candidate.candidate_id.clone(),
             demo_signature: portable_demo_signature(Path::new(&candidate.source_demo))?,
@@ -1229,8 +1471,7 @@ impl RecordingIndex {
                 .unwrap_or_else(|| output_fingerprint(&output).unwrap_or_default()),
             output_path: output,
             completed_utc: Utc::now().to_rfc3339(),
-        };
-        self.store_entry(entry)
+        })
     }
 
     fn register_recovered(
@@ -1256,21 +1497,32 @@ impl RecordingIndex {
     }
 
     fn store_entry(&mut self, entry: RecordingEntry) -> Result<()> {
-        let key = entry.recording_key.clone();
-        self.entries.insert(key, entry.clone());
-        self.append(entry)
+        let _writer = RECORDING_INDEX_WRITER.lock();
+        self.append_entry(entry)
     }
 
-    fn append(&self, entry: RecordingEntry) -> Result<()> {
+    // Both normal writes and conditional reconciliation commits hold the writer lock.
+    fn append_entry(&mut self, entry: RecordingEntry) -> Result<()> {
+        let mut line = serde_json::to_vec(&entry)?;
+        line.push(b'\n');
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
         let mut output = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&self.path)?;
-        serde_json::to_writer(&mut output, &entry)?;
-        output.write_all(b"\n")?;
+        if output.metadata()?.len() > 0 {
+            output.seek(SeekFrom::End(-1))?;
+            let mut last = [0];
+            output.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                line.insert(0, b'\n');
+            }
+        }
+        output.write_all(&line)?;
+        self.entries.insert(entry.recording_key.clone(), entry);
         Ok(())
     }
 }
@@ -1369,6 +1621,7 @@ pub fn preview_candidate(candidate: &Candidate, settings: &AppSettings) -> Resul
 }
 
 fn director_display_tag(tag: &str) -> String {
+    if tag.trim() == "confirmed_airshot" { return "Airshot".into(); }
     tag.trim().replace(['_', '-'], " ")
 }
 
@@ -1981,7 +2234,11 @@ pub fn prepare_hlae_batch(candidates: &[Candidate], settings: &AppSettings) -> R
         "tf2_demo_toolkit_batch_{}",
         Utc::now().format("%Y%m%d_%H%M%S_%3f")
     ));
-    fs::create_dir_all(&session)?;
+    if settings.recording_format.contains("Image") {
+        fs::create_dir(&session)?;
+    } else {
+        fs::create_dir_all(&session)?;
+    }
     fs::write(session.join("offline_safety.cfg"), offline_cfg().as_bytes())?;
     fs::write(
         session.join("tf2_demo_toolkit_recording_profile.cfg"),
@@ -1996,6 +2253,7 @@ pub fn launch_hlae_batch(
     replace_existing: bool,
     progress: Option<RecordingProgressSink>,
 ) -> Result<PathBuf> {
+    let custom = batch_option_prefix(&settings.batch_launch_options)?;
     recover_interrupted_profile()?;
     let session = prepare_hlae_batch(candidates, settings)?;
     let diagnostic_log = session.join("hlae_recording_diagnostics.log");
@@ -2047,6 +2305,13 @@ pub fn launch_hlae_batch(
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("rust_session");
+    let image_log = settings.recording_format.contains("Image")
+        .then(|| image_sequence::log_name(&session))
+        .transpose()?;
+    let recording_log = game.join(image_log.as_deref().unwrap_or("tf2_demo_toolkit_recording.log"));
+    if image_log.is_some() {
+        anyhow::ensure!(!recording_log.exists(), "image recording log already exists");
+    }
     let staged_root = game
         .join("demos/tf2_demo_toolkit_batch")
         .join(session_name);
@@ -2148,7 +2413,7 @@ pub fn launch_hlae_batch(
             fs::write(cfg_root.join(format!("{base}_start.cfg")), start_cfg)?;
             fs::write(
                 cfg_root.join(format!("{base}_stop.cfg")),
-                recording_stop_cfg(settings, &prepared.config_base),
+                recording_stop_cfg(settings, prepared),
             )?;
         }
     }
@@ -2180,8 +2445,9 @@ pub fn launch_hlae_batch(
             settings.dx_level.split_whitespace().next().unwrap_or("98")
         )
     };
+    let log_argument = image_log.as_ref().map_or_else(String::new, |log| format!("+con_logfile {log} "));
     let game_arguments = format!(
-        "-steam -insecure +sv_lan 1 -novid -window -noborder -console -no_texture_stream -afxGame tf -w {width} -h {height} {dx_argument}+tf_delete_temp_files 0 +exec tf2_demo_toolkit_offline.cfg +exec tf2_demo_toolkit_recording_profile.cfg +playdemo {}",
+        "-steam -insecure +sv_lan 1 -novid -window -noborder -console -no_texture_stream -afxGame tf {custom}-w {width} -h {height} {dx_argument}+tf_delete_temp_files 0 +exec tf2_demo_toolkit_offline.cfg +exec tf2_demo_toolkit_recording_profile.cfg {log_argument}+playdemo {}",
         staged_relatives[0]
     );
     let encoding_log = match effective_mp4_encoding(settings)? {
@@ -2239,8 +2505,9 @@ pub fn launch_hlae_batch(
             profile.backup_directory.display()
         ),
     );
-    let recording_log = game.join("tf2_demo_toolkit_recording.log");
-    let _ = fs::remove_file(&recording_log);
+    if image_log.is_none() {
+        let _ = fs::remove_file(&recording_log);
+    }
     let launch_log = session.join("hlae_launch.log");
     let launch_log_file = File::create(&launch_log)?;
     let mut launch = Command::new(&settings.hlae_executable);
@@ -2260,6 +2527,16 @@ pub fn launch_hlae_batch(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         launch.creation_flags(CREATE_NO_WINDOW);
     }
+    let stop_guard = match cooperative_stop::register(
+        &session, game.join("cfg/tf2_demo_toolkit_batch").join(session_name),
+        prepared_clips.iter().map(|clip| format!("{}_start.cfg", clip.config_base)).collect(),
+    ) {
+        Ok(active) => active,
+        Err(error) => {
+            let restore = restore_recording_profile(&profile);
+            return Err(error).context(format!("could not register batch stop control. Restore: {restore:?}"));
+        }
+    };
     let launch_result = launch.spawn();
     let mut child = match launch_result {
         Ok(child) => {
@@ -2302,6 +2579,7 @@ pub fn launch_hlae_batch(
         let (completed, failed) = finalize_recording_session(
             &mut child,
             &profile.tf_process_name,
+            &recording_log,
             &finalizer_game,
             &finalizer_session,
             &prepared_clips,
@@ -2309,14 +2587,14 @@ pub fn launch_hlae_batch(
             progress.as_ref(),
             &diagnostic_log,
         );
+        drop(stop_guard);
         if let Some(sink) = &progress {
             sink(RecordingProgress::Status("Archiving recording logs".into()));
         }
-        let tf2_console_log = finalizer_game.join("tf2_demo_toolkit_recording.log");
-        if tf2_console_log.is_file() {
-            match fs::copy(&tf2_console_log, finalizer_session.join("tf2_console.log")) {
+        if recording_log.is_file() {
+            match fs::copy(&recording_log, finalizer_session.join("tf2_console.log")) {
                 Ok(_) => {
-                    let _ = fs::remove_file(&tf2_console_log);
+                    let _ = fs::remove_file(&recording_log);
                 }
                 Err(error) => log_recording_diagnostic(
                     &diagnostic_log,
@@ -2327,7 +2605,15 @@ pub fn launch_hlae_batch(
         if let Some(sink) = &progress {
             sink(RecordingProgress::Status("Restoring TF2 files".into()));
         }
-        let restore_succeeded = if let Err(error) = restore_recording_profile(&profile) {
+        let restore_result = if cooperative_stop::requested(&finalizer_session)
+            && !matches!(child.try_wait(), Ok(Some(_)))
+        {
+            *CONFIG_PHASE.lock() = ConfigPhase::Attention;
+            Err(anyhow::anyhow!("HLAE shutdown unconfirmed after stop. Close HLAE and use profile recovery"))
+        } else {
+            restore_recording_profile(&profile)
+        };
+        let restore_succeeded = if let Err(error) = restore_result {
             log_recording_diagnostic(&diagnostic_log, format!("ERROR: restore failed: {error}"));
             let _ = fs::write(
                 profile.backup_directory.join("RESTORE_REQUIRED.txt"),
@@ -2370,24 +2656,7 @@ pub fn launch_hlae_batch(
 }
 
 pub fn recover_interrupted_profile() -> Result<bool> {
-    let pointer = active_profile_path();
-    if !pointer.is_file() {
-        return Ok(false);
-    }
-    let profile: RecordingProfileSession = serde_json::from_slice(&fs::read(&pointer)?)
-        .context("the interrupted recording recovery file is invalid")?;
-    if windows_process_is_running(&profile.tf_process_name) {
-        bail!("a TF2 recording session is still active; close TF2 before reopening the helper");
-    }
-    stop_hlae_launcher(&profile)?;
-    if let Err(error) = restore_recording_profile(&profile) {
-        let _ = fs::write(
-            profile.backup_directory.join("RESTORE_REQUIRED.txt"),
-            error.to_string(),
-        );
-        return Err(error);
-    }
-    Ok(true)
+    restore_retained_profile(&active_profile_path(), false)
 }
 
 pub(crate) fn ensure_profile_inactive(pointer: &Path) -> Result<()> {
@@ -2405,16 +2674,25 @@ pub(crate) fn ensure_profile_inactive(pointer: &Path) -> Result<()> {
 /// closed during recording, stop the TF2 instance launched for that session
 /// and restore the original custom files and configuration before exiting.
 pub fn shutdown_active_recording() -> Result<bool> {
-    let pointer = active_profile_path();
-    if !pointer.is_file() {
-        return Ok(false);
+    restore_retained_profile(&active_profile_path(), true)
+}
+
+fn restore_retained_profile(pointer: &Path, closing_toolkit: bool) -> Result<bool> {
+    let bytes = match fs::read(pointer) {
+        Ok(bytes) => bytes,
+        // The TF2-exit monitor may already have finished restoring.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let profile: RecordingProfileSession = serde_json::from_slice(&bytes)
+        .context("the recording recovery file is invalid")?;
+    if !closing_toolkit && windows_process_is_running(&profile.tf_process_name) {
+        bail!("a TF2 recording session is still active; close TF2 before reopening the helper");
     }
-    let profile: RecordingProfileSession = serde_json::from_slice(&fs::read(&pointer)?)
-        .context("the active recording recovery file is invalid")?;
     // A close during loading must also stop the launcher, otherwise it could
     // start TF2 after we have put the player's original profile back.
     stop_hlae_launcher(&profile)?;
-    if windows_process_is_running(&profile.tf_process_name) {
+    if closing_toolkit && windows_process_is_running(&profile.tf_process_name) {
         stop_windows_process(&profile.tf_process_name)?;
         for _ in 0..20 {
             if !windows_process_is_running(&profile.tf_process_name) {
@@ -2429,7 +2707,7 @@ pub fn shutdown_active_recording() -> Result<bool> {
             );
         }
     }
-    if let Err(error) = restore_recording_profile(&profile) {
+    if let Err(error) = restore_recording_profile_with_status(&profile, pointer) {
         let _ = fs::write(
             profile.backup_directory.join("RESTORE_REQUIRED.txt"),
             error.to_string(),
@@ -2562,6 +2840,10 @@ fn stage_recording_profile_at(
         // The player's config.cfg stays in the backup. Supply ordinary camera
         // navigation/menu binds; manual MIRV's configured shortcuts load later.
         fs::write(&config, "bind w +forward\nbind s +back\nbind a +moveleft\nbind d +moveright\nbind SPACE +jump\nbind CTRL +duck\nbind SHIFT +speed\nbind ESCAPE cancelselect\nbind ` toggleconsole\n")?;
+        // Snapshot only the isolated profiles, never include them in the original hashes.
+        for (folder, path) in [("cfg", &cfg_folder), ("custom", &custom)] {
+            fs::write(session.backup_directory.join(format!("{folder}.staged.sha256")), profile_tree_fingerprint(path, &[])?)?;
+        }
         Ok(())
     })();
     if let Err(error) = result {
@@ -2574,8 +2856,14 @@ fn stage_recording_profile_at(
 }
 
 fn restore_recording_profile(session: &RecordingProfileSession) -> Result<()> {
-    let result = restore_recording_profile_at(session, &active_profile_path());
-    if result.is_err() { *CONFIG_PHASE.lock() = ConfigPhase::Attention; }
+    restore_recording_profile_with_status(session, &active_profile_path())
+}
+
+fn restore_recording_profile_with_status(session: &RecordingProfileSession, pointer: &Path) -> Result<()> {
+    let result = restore_recording_profile_at(session, pointer);
+    if result.is_err() && pointer == active_profile_path() {
+        *CONFIG_PHASE.lock() = ConfigPhase::Attention;
+    }
     result
 }
 
@@ -2593,6 +2881,7 @@ fn restore_recording_profile_at(session: &RecordingProfileSession, pointer: &Pat
     if windows_process_state(&session.tf_process_name) != Some(false) {
         bail!("TF2 may still be running; its temporary profile and backups were retained for recovery");
     }
+    verify_profile_restore_sources(session)?;
     let custom = session.game_directory.join("custom");
     let cfg_folder = session.game_directory.join("cfg");
     let cfg_folder_backup = session.backup_directory.join("cfg_original");
@@ -2618,6 +2907,7 @@ fn restore_recording_profile_at(session: &RecordingProfileSession, pointer: &Pat
     let offline_cfg_existed = session.original_offline_cfg_existed || offline_cfg_backup.is_file();
 
     if session.isolated_custom {
+        preserve_changed_profile_tree(&custom, &custom_backup, session.original_custom_existed)?;
         restore_original_directory(&custom, &custom_backup, session.original_custom_existed)?;
     } else {
         if profile_backup.exists() || !session.original_profile_existed {
@@ -2639,6 +2929,7 @@ fn restore_recording_profile_at(session: &RecordingProfileSession, pointer: &Pat
         restore_hitsound_files(session)?;
     }
     if cfg_snapshot_exists || session.original_cfg_folder_existed || session.clean_cfg {
+        preserve_changed_profile_tree(&cfg_folder, &cfg_folder_backup, session.original_cfg_folder_existed)?;
         restore_original_directory(&cfg_folder, &cfg_folder_backup, session.original_cfg_folder_existed)?;
     } else {
         // Legacy fallback for a session started by an earlier build, which
@@ -2688,6 +2979,59 @@ fn restore_lock() -> &'static Mutex<()> {
     RESTORE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
+/// Check every available original before moving either tree. A final checksum
+/// alone detects a damaged backup only after consuming it and replacing the live
+/// folders. Retried restores may have already moved one original into place.
+fn verify_profile_restore_sources(session: &RecordingProfileSession) -> Result<()> {
+    for (folder, backup_name, originally_existed, expected) in [
+        ("cfg", "cfg_original", session.original_cfg_folder_existed, &session.original_cfg_fingerprint),
+        ("custom", "custom_original", session.original_custom_existed, &session.original_custom_fingerprint),
+    ] {
+        // Older recovery records have no whole-tree fingerprint. Keep their
+        // existing individual-file recovery and final verification paths.
+        let Some(expected) = expected else { continue };
+        let current = session.game_directory.join(folder);
+        let backup = session.backup_directory.join(backup_name);
+        let backup_present = match fs::symlink_metadata(&backup) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error).context(format!("could not inspect recovery source {}", backup.display())),
+        };
+        if !backup_present && !originally_existed {
+            // No original tree exists to check; the temporary tree is removed
+            // later by the established fresh-install restoration path.
+            continue;
+        }
+        let source = if backup_present { &backup } else { &current };
+        let excluded = session.temporary_paths.iter()
+            .filter_map(|path| path.strip_prefix(&current).ok())
+            .map(|relative| source.join(relative))
+            .collect::<Vec<_>>();
+        let actual = profile_tree_fingerprint(source, &excluded)
+            .with_context(|| format!("could not verify recovery source {}; current files and backups were retained", source.display()))?;
+        if &actual != expected {
+            bail!(
+                "recovery source {} does not match the original file snapshot; current files, backups and the recovery record were retained",
+                source.display()
+            );
+        }
+        if folder == "custom" {
+            // The final verifier also compares these legacy-compatible copies.
+            // Check them now, while the verified original custom tree is intact.
+            for relative in &session.hitsound_files {
+                let hitsound_backup = session.backup_directory.join("hitsounds_original").join(relative);
+                if !files_match(&source.join(relative), &hitsound_backup)? {
+                    bail!(
+                        "hitsound recovery copy {} does not match the original custom tree; current files, backups and the recovery record were retained",
+                        hitsound_backup.display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn track_hlae_launcher(profile: &mut RecordingProfileSession, child: &mut std::process::Child) -> Result<()> {
     let result = (|| -> Result<()> {
         let pid = sysinfo::Pid::from_u32(child.id());
@@ -2731,6 +3075,30 @@ fn stop_hlae_launcher(profile: &RecordingProfileSession) -> Result<()> {
         thread::sleep(Duration::from_millis(100));
     }
     bail!("HLAE did not close; original TF2 backups were retained")
+}
+
+// Never merge temporary game binds into the multiplayer profile. Preserve edits
+// (and engine writes, which cannot reliably be distinguished) outside cfg/custom.
+fn preserve_changed_profile_tree(current: &Path, backup: &Path, existed: bool) -> Result<()> {
+    if (existed && !backup.is_dir()) || !current.try_exists()? {
+        return Ok(()); // Already restored, or staging stopped before creating the temporary tree.
+    }
+    let folder = current.file_name().context("missing profile directory name")?.to_string_lossy();
+    let session = backup.parent().context("missing recording backup directory")?;
+    let baseline = session.join(format!("{folder}.staged.sha256"));
+    if !baseline.try_exists()? { return Ok(()); } // Older profile or incomplete staging.
+    if fs::read_to_string(baseline)? == profile_tree_fingerprint(current, &[])? {
+        return Ok(());
+    }
+    let archive = current.parent().context("missing game directory")?
+        .join("tf2_demo_toolkit_profile_changes")
+        .join(session.file_name().context("missing recording session name")?);
+    fs::create_dir_all(&archive)?;
+    let destination = archive.join(folder.as_ref());
+    anyhow::ensure!(!destination.try_exists()?, "preserved profile already exists at {}", destination.display());
+    fs::rename(current, &destination)
+        .with_context(|| format!("could not retain isolated profile changes at {}", destination.display()))?;
+    Ok(())
 }
 
 /// A retry after a registry/verification failure must not delete a folder
@@ -2866,9 +3234,14 @@ fn vpk_is_cosmetic(path: &Path) -> Result<bool> {
 
 const TF2_SETTINGS_REGISTRY_KEY: &str = r"HKCU\Software\Valve\Source\tf\Settings";
 
+#[cfg(not(windows))]
+fn capture_dx_level(_selected: &str) -> Result<(bool, bool, String, String)> {
+    Ok((false, false, String::new(), String::new()))
+}
+
+#[cfg(windows)]
 fn capture_dx_level(selected: &str) -> Result<(bool, bool, String, String)> {
-    let applied = cfg!(target_os = "windows")
-        && !selected.trim().is_empty()
+    let applied = !selected.trim().is_empty()
         && !selected.trim().to_ascii_lowercase().starts_with("default");
     if !applied {
         return Ok((false, false, String::new(), String::new()));
@@ -2877,10 +3250,23 @@ fn capture_dx_level(selected: &str) -> Result<(bool, bool, String, String)> {
         "reg.exe",
         &["query", TF2_SETTINGS_REGISTRY_KEY, "/v", "DXLevel_V1"],
     )?;
-    if !output.status.success() {
+    parse_dx_level_query(output.status.success(), &output.stdout, dx_level_registry_value_exists)
+        .context("could not verify TF2's original DXLevel_V1 registry setting")
+}
+
+#[cfg(any(windows, test))]
+fn parse_dx_level_query(
+    query_succeeded: bool,
+    stdout: &[u8],
+    value_exists: impl FnOnce() -> io::Result<bool>,
+) -> Result<(bool, bool, String, String)> {
+    if !query_succeeded {
+        if value_exists()? {
+            bail!("the registry value exists, but reg.exe could not read it");
+        }
         return Ok((true, false, String::new(), String::new()));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(stdout);
     for line in text.lines() {
         let values = line.split_whitespace().collect::<Vec<_>>();
         if values
@@ -2891,7 +3277,48 @@ fn capture_dx_level(selected: &str) -> Result<(bool, bool, String, String)> {
             return Ok((true, true, values[1].to_owned(), values[2..].join(" ")));
         }
     }
-    Ok((true, false, String::new(), String::new()))
+    bail!("reg.exe returned no readable DXLevel_V1 value")
+}
+
+#[cfg(windows)]
+fn dx_level_registry_value_exists() -> io::Result<bool> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            key: isize,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            value_type: *mut u32,
+            data: *mut std::ffi::c_void,
+            size: *mut u32,
+        ) -> i32;
+    }
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const RRF_RT_ANY: u32 = 0x0000_ffff;
+    const RRF_NOEXPAND: u32 = 0x1000_0000;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    let subkey: Vec<_> = TF2_SETTINGS_REGISTRY_KEY["HKCU\\".len()..]
+        .encode_utf16().chain(Some(0)).collect();
+    let value: Vec<_> = "DXLevel_V1".encode_utf16().chain(Some(0)).collect();
+    let mut size = 0;
+    // Request the size only to distinguish a missing value from a failed read.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_ANY | RRF_NOEXPAND,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    match status {
+        0 => Ok(true),
+        ERROR_FILE_NOT_FOUND => Ok(false),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
 }
 
 fn restore_dx_level(session: &RecordingProfileSession) -> Result<()> {
@@ -3181,9 +3608,7 @@ fn write_active_profile(session: &RecordingProfileSession, pointer: &Path) -> Re
     }
     let temporary = pointer.with_extension("json.tmp");
     fs::write(&temporary, serde_json::to_vec_pretty(session)?)?;
-    if pointer.exists() {
-        fs::remove_file(&pointer)?;
-    }
+    // Keep the previous recovery pointer intact if replacement fails.
     fs::rename(temporary, pointer)?;
     Ok(())
 }
@@ -3553,21 +3978,44 @@ fn log_recording_finalize(session: &Path, message: impl AsRef<str>) {
 }
 
 fn clip_window(candidate: &Candidate, settings: &AppSettings) -> (i64, i64) {
-    let first = candidate
-        .point_of_kill_ticks
-        .first()
-        .copied()
-        .unwrap_or(candidate.clip_start_tick);
-    let last = candidate
-        .point_of_kill_ticks
-        .last()
-        .copied()
-        .unwrap_or(candidate.clip_end_tick);
-    let lead_ticks = (settings.lead_seconds as f64 * 66.666_666_7).round() as i64;
-    let outro_ticks = (settings.outro_seconds as f64 * 66.666_666_7).round() as i64;
-    let start = (first - lead_ticks).max(0);
-    let end = last + outro_ticks;
-    (start, end.max(start + 1))
+    let ticks = &candidate.point_of_kill_ticks;
+    padded_window(
+        ticks.first().copied().unwrap_or(candidate.clip_start_tick),
+        ticks.last().copied().unwrap_or(candidate.clip_end_tick),
+        settings.lead_seconds, settings.outro_seconds,
+    )
+}
+
+/// Shared by the recorder, demo playback and the live timeline.
+pub(crate) fn padded_window(first: i64, last: i64, lead: u32, tail: u32) -> (i64, i64) {
+    let ticks = |seconds: u32| (seconds as f64 * 66.666_666_7).round() as i64;
+    if lead == 0 && tail == 0 && first == last {
+        // The capture command runs one tick after the seek.
+        return (first.saturating_sub(2).max(0), last.saturating_add(2).max(2));
+    }
+    let start = first.saturating_sub(ticks(lead)).max(0);
+    let end = last.saturating_add(ticks(tail));
+    (start, end.max(start.saturating_add(1)))
+}
+
+#[test]
+fn recording_end_follows_final_list_entry_and_tail() {
+    let mut c = Candidate { point_of_kill_ticks: vec![3210, 3307, 3375], ..Default::default() };
+    let mut settings = AppSettings { lead_seconds: 5, outro_seconds: 3, ..Default::default() };
+    assert_eq!(clip_window(&c, &settings), (2877, 3575));
+    let vdm = vdm_text(&[(1, c.clone())], "test", None, &settings).unwrap();
+    assert_eq!(vdm.matches("name \"Start clip\"").count(), 1);
+    assert_eq!(vdm.matches("name \"Stop clip\"").count(), 1);
+    assert!(vdm.contains("name \"Stop clip\"\n        starttick \"3575\""));
+    settings.lead_seconds = 1;
+    assert_eq!(clip_window(&c, &settings), (3143, 3575));
+    settings.outro_seconds = 7;
+    assert_eq!(clip_window(&c, &settings), (3143, 3842));
+    c.point_of_kill_ticks = vec![3210, 3375, 3375, 3307];
+    assert_eq!(clip_window(&c, &settings).1, 3774);
+    c.point_of_kill_ticks = vec![30];
+    assert_eq!(clip_window(&c, &settings), (0, 497));
+    assert_eq!(padded_window(42, 42, 0, 0), (40, 44));
 }
 
 /// Assign exact clip windows to independent demo playbacks whenever the
@@ -3923,7 +4371,12 @@ fn vdm_text(
         add_vdm_action(&mut lines, &mut action, "PlayCommands", "Start clip", start + 1, None, &format!("{focus}exec tf2_demo_toolkit_batch/{session_name}/{base}_start"));
         add_vdm_action(&mut lines, &mut action, "PlayCommands", "Stop clip", end, None, &format!("exec tf2_demo_toolkit_batch/{session_name}/{base}_stop"));
         previous_finalize_tick = end + RECORDING_FLUSH_TICKS;
-        add_vdm_action(&mut lines, &mut action, "PlayCommands", "Finalize clip", previous_finalize_tick, None, &format!("echo TF2FRAG_RECORD_FINALIZED {base}"));
+        let finalize = if settings.recording_format.contains("Image") {
+            format!("echo TF2FRAG_IMAGE_FINALIZED_{}", image_sequence::capture_base(session_name, *order))
+        } else {
+            format!("echo TF2FRAG_RECORD_FINALIZED {base}")
+        };
+        add_vdm_action(&mut lines, &mut action, "PlayCommands", "Finalize clip", previous_finalize_tick, None, &finalize);
     }
     if let Some(demo) = next_demo {
         add_vdm_action(
@@ -3972,6 +4425,38 @@ fn add_vdm_action(
     *action += 1;
 }
 
+fn batch_option_prefix(raw: &str) -> Result<String> {
+    let args = crate::output_plan::options(raw)?;
+    Ok(if args.is_empty() { String::new() } else { format!("{} ", args.join(" ")) })
+}
+
+fn batch_category(settings: &AppSettings, tag: &str, count: Option<usize>) -> String {
+    if settings.batch_group_victims {
+        crate::output_plan::bucket(count).to_owned()
+    } else if settings.recording_format.contains("Image") {
+        String::new() // Legacy image paths go directly under Image Sequences.
+    } else {
+        tag.to_owned()
+    }
+}
+
+pub(crate) fn batch_example(settings: &AppSettings) -> String {
+    let category = batch_category(settings, "Projectile Kill", Some(2));
+    let key = "83ab629ec3abc0d1849029be";
+    let name = if settings.batch_short_names {
+        crate::output_plan::short_name("Projectile Kill", 37954, key)
+    } else {
+        format!("2026-12-05_23-01-27__Demoman__t37621-38215__k{key}")
+    };
+    let root = &settings.recording_output_directory;
+    let path = if settings.recording_format.contains("Image") {
+        root.join("Image Sequences").join(category).join(name).join("Frames")
+    } else {
+        root.join("Videos").join(category).join(format!("{name}.{}", encoded_extension(settings)))
+    };
+    path.display().to_string()
+}
+
 fn prepare_recording_clips(
     candidates: &[Candidate],
     session_name: &str,
@@ -4003,11 +4488,17 @@ fn prepare_recording_clips(
         } else {
             &candidate.candidate_id
         });
-        let base_identifier = format!(
-            "{demo_name}__{candidate_name}__t{start_tick}-{end_tick}__k{}",
-            recording_key_token(&recording_key)
-        );
-        let output_category = candidate_output_category(candidate);
+        let tag = candidate_output_category(candidate);
+        let output_category = batch_category(settings, &tag, crate::output_plan::victims(candidate));
+        let base_identifier = if settings.batch_short_names {
+            let tick = candidate.point_of_kill_ticks.first().copied().unwrap_or(candidate.clip_start_tick);
+            crate::output_plan::short_name(&tag, tick, &recording_key)
+        } else {
+            format!(
+                "{demo_name}__{candidate_name}__t{start_tick}-{end_tick}__k{}",
+                recording_key_token(&recording_key)
+            )
+        };
         let recording_identifier = unique_recording_identifier(
             &settings.recording_output_directory,
             &output_category,
@@ -4015,13 +4506,13 @@ fn prepare_recording_clips(
             encoded,
             extension,
             &reserved_identifiers,
-        );
+        )?;
         reserved_identifiers.insert(recording_identifier.clone());
         let config_base = format!(
             "{:03}_{}_t{}-{}",
             order, candidate_name, candidate.clip_start_tick, candidate.clip_end_tick
         );
-        let capture_base = format!("tf2frag_{session_name}_{order:03}");
+        let capture_base = image_sequence::capture_base(session_name, order);
         let (working_path, final_output_path, frames_path, audio_path) = if encoded {
             // HLAE writes into a short private folder. The descriptive output
             // name is applied only when the completed file is moved out.
@@ -4037,6 +4528,7 @@ fn prepare_recording_clips(
             let sequence = settings
                 .recording_output_directory
                 .join("Image Sequences")
+                .join(&output_category)
                 .join(&recording_identifier);
             let frames = sequence.join("Frames");
             let audio = sequence.join("Audio");
@@ -4069,8 +4561,8 @@ fn unique_recording_identifier(
     encoded: bool,
     extension: &str,
     reserved: &HashSet<String>,
-) -> String {
-    for suffix in 1usize.. {
+) -> Result<String> {
+    for suffix in 1usize..=100_000 {
         let candidate = if suffix == 1 {
             base.to_owned()
         } else {
@@ -4081,13 +4573,16 @@ fn unique_recording_identifier(
                 .join(output_category)
                 .join(format!("{candidate}.{extension}"))
         } else {
-            root.join("Image Sequences").join(&candidate)
+            root.join("Image Sequences").join(output_category).join(&candidate)
         };
-        if !final_path.exists() && !reserved.contains(&candidate) {
-            return candidate;
+        if reserved.contains(&candidate) { continue; }
+        match final_path.symlink_metadata() {
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(error) => return Err(error).context("cannot check batch output path"),
         }
     }
-    unreachable!()
+    bail!("too many collisions for {base}")
 }
 
 fn write_recording_manifest(
@@ -4129,10 +4624,14 @@ fn write_recording_manifest(
     let manifest = json!({
         "format": "tf2-hlae-recording-queue",
         "version": 9,
+        "image_completion_version": settings.recording_format.contains("Image").then_some(image_sequence::VERSION),
         "batch_status": batch_status,
         "batch_error": error,
         "offline_only": true,
         "output_format": settings.recording_format,
+        "batch_launch_options": settings.batch_launch_options,
+        "batch_group_victims": settings.batch_group_victims,
+        "batch_short_names": settings.batch_short_names,
         "ffmpeg_executable": settings.ffmpeg_executable,
         "game_directory": game,
         "encoding": mp4_encoding_manifest(settings),
@@ -4221,6 +4720,7 @@ fn write_json_atomic(path: &Path, value: &serde_json::Value) -> Result<()> {
 fn finalize_recording_session(
     child: &mut std::process::Child,
     tf_process_name: &str,
+    recording_log: &Path,
     game: &Path,
     session: &Path,
     clips: &[PreparedClip],
@@ -4229,7 +4729,6 @@ fn finalize_recording_session(
     diagnostic_log: &Path,
 ) -> (usize, usize) {
     update_recording_manifest(session, None, "Running", None, None, None);
-    let recording_log = game.join("tf2_demo_toolkit_recording.log");
     let start_deadline = Instant::now() + Duration::from_secs(120);
     let mut tf2_started = false;
     let mut query_warning_logged = false;
@@ -4269,7 +4768,7 @@ fn finalize_recording_session(
     } else {
         loop {
             process_recording_markers(
-                &recording_log,
+                recording_log,
                 &mut processed_lines,
                 clips,
                 game,
@@ -4312,6 +4811,12 @@ fn finalize_recording_session(
                 break;
             }
 
+            if cooperative_stop::requested(session) {
+                // The queued start runs quit only after the normal stop and flush.
+                // Never escalate a cooperative stop into a process kill.
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            }
             if batch_finished_at
                 .is_some_and(|finished| finished.elapsed() >= Duration::from_secs(5))
             {
@@ -4338,7 +4843,7 @@ fn finalize_recording_session(
         }
     }
     process_recording_markers(
-        &recording_log,
+        recording_log,
         &mut processed_lines,
         clips,
         game,
@@ -4362,10 +4867,29 @@ fn finalize_recording_session(
             "TF2 closed before the final batch marker; waiting for HLAE to flush before consolidating completed captures",
         );
     }
-    wait_for_hlae_shutdown(child, diagnostic_log);
+    let stopping = cooperative_stop::requested(session);
+    if stopping {
+        // Allow launcher shutdown without a termination fallback on the user stop path.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+            thread::sleep(Duration::from_millis(100));
+        }
+    } else {
+        wait_for_hlae_shutdown(child, diagnostic_log);
+    }
     for clip in clips {
         if !completed.contains(&clip.config_base) && !failed.contains(&clip.config_base) {
-            if capture_artifacts_exist(clip, game, settings) {
+            if settings.recording_format.contains("Image") {
+                mark_unfinished_clip(
+                    clip, session, diagnostic_log, "RecoveryPending",
+                    "no confirmed image completion; source media retained for salvage", &mut failed,
+                );
+            } else if stopping {
+                mark_unfinished_clip(
+                    clip, session, diagnostic_log, "Interrupted",
+                    "stop requested before finalization evidence. Retained for manual review", &mut failed,
+                );
+            } else if capture_artifacts_exist(clip, game, settings) {
                 if let Some(sink) = progress {
                     sink(RecordingProgress::Status(format!(
                         "Consolidating recorded candidate {} / {}: {}",
@@ -4423,6 +4947,32 @@ fn process_recording_markers(
     failed: &mut HashSet<String>,
     marker_state: &mut RecordingMarkerState,
 ) {
+    if settings.recording_format.contains("Image") {
+        let Ok(evidence) = image_sequence::CompletionLog::read(log_path) else {
+            return;
+        };
+        marker_state.batch_finished |= evidence.batch_finished;
+        marker_state.finalized_markers = marker_state.finalized_markers.max(evidence.finished.len());
+        for clip in clips {
+            if evidence.started.contains(&clip.capture_base)
+                && marker_state.started_clips.insert(clip.config_base.clone())
+            {
+                if let Some(sink) = progress {
+                    sink(RecordingProgress::ClipStarted {
+                        candidate_id: clip.candidate.candidate_id.clone(),
+                        current: marker_state.started_clips.len(),
+                        total: clips.len(),
+                    });
+                }
+            }
+            if evidence.finished.contains(&clip.capture_base) {
+                finalize_one_clip(
+                    clip, game, session, settings, progress, diagnostic_log, completed, failed,
+                );
+            }
+        }
+        return;
+    }
     let Ok(text) = fs::read_to_string(log_path) else {
         return;
     };
@@ -4477,6 +5027,18 @@ fn process_recording_markers(
     *processed_lines = lines.len();
 }
 
+fn is_image_capture_file(path: &Path, capture_base: &str) -> bool {
+    !capture_base.trim().is_empty()
+        && path.file_name().and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(capture_base))
+        && path.extension().and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                matches!(extension.to_ascii_lowercase().as_str(), "tga" | "jpg" | "jpeg" | "wav")
+            })
+        && fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+}
+
 fn capture_artifacts_exist(clip: &PreparedClip, game: &Path, settings: &AppSettings) -> bool {
     if settings.recording_format.contains("Image") {
         return fs::read_dir(game)
@@ -4484,14 +5046,7 @@ fn capture_artifacts_exist(clip: &PreparedClip, game: &Path, settings: &AppSetti
             .into_iter()
             .flatten()
             .filter_map(|entry| entry.ok())
-            .any(|entry| {
-                entry.path().is_file()
-                    && entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| name.starts_with(&clip.capture_base))
-                    && fs::metadata(entry.path()).is_ok_and(|metadata| metadata.len() > 0)
-            });
+            .any(|entry| is_image_capture_file(&entry.path(), &clip.capture_base));
     }
     let Some(working) = &clip.working_path else {
         return false;
@@ -4596,7 +5151,9 @@ fn finalize_one_clip(
         None,
     );
     let result = if settings.recording_format.contains("Image") {
-        finalize_image_sequence(clip, game)
+        // The image monitor only calls this branch with session-scoped finish evidence.
+        image_sequence::publish(clip, game, session, settings, true)
+            .map(|_| clip.final_output_path.clone())
     } else {
         finalize_encoded_video(clip, settings, diagnostic_log)
     };
@@ -4744,11 +5301,7 @@ fn finalize_image_sequence(clip: &PreparedClip, game: &Path) -> Result<PathBuf> 
     while Instant::now() < deadline {
         sources = fs::read_dir(game)?
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|value| value.to_str())
-                    .is_some_and(|value| value.starts_with(&clip.capture_base))
-            })
+            .filter(|path| is_image_capture_file(path, &clip.capture_base))
             .collect();
         if !sources.is_empty() {
             break;
@@ -4850,7 +5403,7 @@ fn finalize_encoded_video(
         );
     }
     wait_for_stable_file(&muxing, Duration::from_secs(20))?;
-    move_file(&muxing, &clip.final_output_path)?;
+    move_encoded_recording(&muxing, &clip.final_output_path)?;
     let _ = fs::remove_file(&video);
     let _ = fs::remove_file(&audio);
     remove_empty_tree(working);
@@ -5062,6 +5615,48 @@ fn wait_for_stable_file(path: &Path, timeout: Duration) -> Result<u64> {
     bail!("output did not become stable: {}", path.display())
 }
 
+fn move_encoded_recording(source: &Path, destination: &Path) -> Result<()> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::rename(source, destination) {
+        Ok(()) => Ok(()),
+        Err(_) => copy_encoded_recording(source, destination, |from, to| fs::copy(from, to)),
+    }
+}
+
+fn copy_encoded_recording(
+    source: &Path,
+    destination: &Path,
+    copy: impl FnOnce(&Path, &Path) -> io::Result<u64>,
+) -> Result<()> {
+    let parent = destination
+        .parent()
+        .context("encoded recording output has no parent directory")?;
+    let process_id = std::process::id();
+    let nonce = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let staging = (0u32..)
+        .find_map(|attempt| {
+            let path = parent.join(format!(".tf2tk-{process_id}-{nonce:x}-{attempt}"));
+            match fs::create_dir(&path) {
+                Ok(()) => Some(Ok(path)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
+                Err(error) => Some(Err(error)),
+            }
+        })
+        .context("could not allocate an encoded recording transfer directory")??;
+    let _cleanup = TemporaryPathGuard::new(vec![staging.clone()]);
+    let partial = staging.join("video.part");
+
+    // Recovery recognizes the final path by its presence. Publish only after
+    // the copy is complete, using a rename within the destination volume.
+    copy(source, &partial)?;
+    OpenOptions::new().write(true).open(&partial)?.sync_all()?;
+    fs::rename(&partial, destination)?;
+    fs::remove_file(source)?;
+    Ok(())
+}
+
 fn move_file(source: &Path, destination: &Path) -> Result<()> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
@@ -5091,9 +5686,9 @@ fn remove_empty_tree(root: &Path) {
 fn recording_start_cfg(clip: &PreparedClip, settings: &AppSettings) -> String {
     let fps = settings.capture_fps;
     if settings.recording_format.starts_with("TGA") {
-        format!("echo TF2FRAG_RECORD_START {}; {}; host_framerate {fps}; startmovie {} raw; hideconsole\n", clip.config_base, clean_capture_screen_commands(), clip.capture_base)
+        format!("echo TF2FRAG_IMAGE_START_{}; {}; host_framerate {fps}; startmovie {} raw; hideconsole\n", clip.capture_base, clean_capture_screen_commands(), clip.capture_base)
     } else if settings.recording_format.starts_with("JPG") {
-        format!("echo TF2FRAG_RECORD_START {}; {}; jpeg_quality {}; host_framerate {fps}; startmovie {} jpeg; hideconsole\n", clip.config_base, clean_capture_screen_commands(), settings.jpg_quality, clip.capture_base)
+        format!("echo TF2FRAG_IMAGE_START_{}; {}; jpeg_quality {}; host_framerate {fps}; startmovie {} jpeg; hideconsole\n", clip.capture_base, clean_capture_screen_commands(), settings.jpg_quality, clip.capture_base)
     } else {
         let output = clip
             .working_path
@@ -5165,13 +5760,12 @@ fn manual_recording_stop_cfg(settings: &AppSettings) -> String {
     format!("echo TF2FRAG_MANUAL_RECORD_END; {stop}; host_framerate 0\n")
 }
 
-fn recording_stop_cfg(settings: &AppSettings, config_base: &str) -> String {
-    let stop = if settings.recording_format.contains("Image") {
-        "endmovie"
+fn recording_stop_cfg(settings: &AppSettings, clip: &PreparedClip) -> String {
+    if settings.recording_format.contains("Image") {
+        format!("echo TF2FRAG_IMAGE_END_{}; endmovie; host_framerate 0\n", clip.capture_base)
     } else {
-        "mirv_streams record end"
-    };
-    format!("echo TF2FRAG_RECORD_END {config_base}; {stop}; host_framerate 0\n")
+        format!("echo TF2FRAG_RECORD_END {}; mirv_streams record end; host_framerate 0\n", clip.config_base)
+    }
 }
 
 fn offline_cfg() -> &'static str {
@@ -5221,7 +5815,7 @@ fn sanitize(value: &str) -> String {
         .collect()
 }
 
-fn candidate_output_category(candidate: &Candidate) -> String {
+pub(crate) fn candidate_output_category(candidate: &Candidate) -> String {
     let tag = candidate.inferred_primary_tag();
     let words = tag
         .split(|character: char| !character.is_ascii_alphanumeric())
@@ -5511,7 +6105,7 @@ fn bool_num(value: bool) -> u8 {
     }
 }
 
-fn recording_key(candidate: &Candidate) -> Result<String> {
+pub(crate) fn recording_key(candidate: &Candidate) -> Result<String> {
     let demo = portable_demo_signature(Path::new(&candidate.source_demo))?;
     let mut identity = vec![
         "v1".to_owned(),
@@ -5621,7 +6215,7 @@ fn demo_signature(path: &Path) -> Result<String> {
 fn file_fingerprint(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hash = Sha256::new();
-    let mut buffer = [0u8; 1024 * 1024];
+    let mut buffer = vec![0u8; 1024 * 1024];
     loop {
         let read = file.read(&mut buffer)?;
         if read == 0 {
@@ -5712,6 +6306,29 @@ fn recording_output_name(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+/// None denotes a legacy/renamed name without a generated identity field.
+/// A recognized but foreign/malformed field is Some(false), never a legacy fallback.
+fn recording_token_matches(name: &str, expected: &str) -> Option<bool> {
+    let (_, field) = name.rsplit_once("__k")?;
+    let token = field.get(..24)?;
+    if !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let suffix = &field[24..];
+    let suffix = suffix.split_once('.').map_or(suffix, |(stem, _)| stem);
+    let valid_suffix = suffix.is_empty() || suffix.strip_prefix('_').is_some_and(|number| {
+        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            && number.parse::<usize>().is_ok_and(|number| number >= 2)
+    });
+    Some(token.eq_ignore_ascii_case(expected) && valid_suffix)
+}
+
+fn indexed_output_matches(entry: &RecordingEntry, expected_token: Option<&str>) -> bool {
+    output_still_exists(&entry.output_path) && expected_token.is_none_or(|token| {
+        recording_token_matches(&recording_output_name(&entry.output_path), token).unwrap_or(true)
+    })
+}
+
 fn final_recording_outputs(root: &Path) -> Vec<PathBuf> {
     let mut outputs = Vec::new();
     let videos = root.join("Videos");
@@ -5728,11 +6345,20 @@ fn final_recording_outputs(root: &Path) -> Vec<PathBuf> {
     }
     let sequences = root.join("Image Sequences");
     if let Ok(entries) = fs::read_dir(sequences) {
-        outputs.extend(
-            entries
-                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                .filter(|path| output_still_exists(path)),
-        );
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
+            if entry.file_name().to_str().is_some_and(crate::output_plan::is_bucket) {
+                if let Ok(children) = fs::read_dir(path) {
+                    outputs.extend(children.flatten()
+                        .filter(|child| child.file_type().is_ok_and(|kind| kind.is_dir()))
+                        .map(|child| child.path())
+                        .filter(|path| output_still_exists(path)));
+                }
+            } else if output_still_exists(&path) {
+                outputs.push(path);
+            }
+        }
     }
     outputs
 }
@@ -5848,7 +6474,7 @@ fn discover_recording_sessions_in(
 }
 
 fn automatic_recovery_disabled(session: &Path) -> bool {
-    session.join(RECOVERY_DISABLED_FILE).is_file()
+    cooperative_stop::requested(session) || session.join(RECOVERY_DISABLED_FILE).is_file()
 }
 
 fn automatic_recovery_attempts(session: &Path) -> u32 {
@@ -5934,6 +6560,20 @@ fn recover_one_recording_session(
     settings: &AppSettings,
     report: &mut RecordingRecoveryReport,
 ) {
+    recover_one_recording_session_with_index(session, settings, report, &index_path());
+}
+
+fn recover_one_recording_session_with_index(
+    session: &Path,
+    settings: &AppSettings,
+    report: &mut RecordingRecoveryReport,
+    recording_index_path: &Path,
+) {
+    if cooperative_stop::requested(session) {
+        report.disabled_sessions += 1;
+        report.retained_sessions += 1;
+        return;
+    }
     let diagnostic_log = session.join("hlae_recording_diagnostics.log");
     let manifest_path = [
         session.join("recording_manifest.json"),
@@ -6010,13 +6650,18 @@ fn recover_one_recording_session(
     } else {
         tf2_game_directory(&recovery_settings.tf2_executable).unwrap_or_default()
     };
-    let mut index = RecordingIndex::load();
+    let mut index = RecordingIndex::load_from_path(
+        recording_index_path,
+        MAX_RECORDING_INDEX_BYTES,
+        MAX_RECORDING_INDEX_ENTRIES,
+    );
     let mut all_complete = true;
+    let image_evidence = (manifest.image_completion_version == Some(image_sequence::VERSION)
+        && image_sequence::is_batch(session))
+        .then(|| image_sequence::retained_log(session, &game));
 
     for stored in &manifest.clips {
         let clip = prepared_clip_from_manifest(stored);
-        let mut artifact_finalize_failed = false;
-        let mut artifact_finalize_error = None;
         let existing_output = stored
             .actual_output_path
             .as_ref()
@@ -6028,24 +6673,35 @@ fn recover_one_recording_session(
             });
         let image_sequence =
             recovery_settings.recording_format.contains("Image") || clip.working_path.is_none();
-        let recoverable_artifacts = if image_sequence {
-            game.is_dir() && capture_artifacts_exist(&clip, &game, &recovery_settings)
-        } else {
-            capture_artifacts_exist(&clip, &game, &recovery_settings)
-        };
+        let automatic_image = image_sequence && image_sequence::is_batch(session);
+        if automatic_image && image_evidence.is_none() && existing_output.as_ref().is_some_and(|output| {
+            index.entries.get(&clip.recording_key).is_some_and(|entry| &entry.output_path == output)
+        }) {
+            // Preserve an already indexed legacy publication and its retained session.
+            all_complete = false;
+            continue;
+        }
 
-        let (output, finalized_now) = if recoverable_artifacts {
-            let result = if image_sequence {
-                finalize_image_sequence(&clip, &game)
+        let (output, finalized_now) = if automatic_image || capture_artifacts_exist(&clip, &game, &recovery_settings) {
+            let result = if automatic_image {
+                if let Some(evidence) = &image_evidence {
+                    image_sequence::publish(
+                        &clip, &game, session, &recovery_settings,
+                        evidence.finished.contains(&clip.capture_base),
+                    ).map(|published| (Some(clip.final_output_path.clone()), published))
+                } else {
+                    Err(anyhow::anyhow!("no session-specific image completion evidence; source media retained for salvage"))
+                }
+            } else if image_sequence {
+                finalize_image_sequence(&clip, &game).map(|output| (Some(output), true))
             } else {
                 finalize_encoded_video(&clip, &recovery_settings, &diagnostic_log)
+                    .map(|output| (Some(output), true))
             };
             match result {
-                Ok(output) => (Some(output), true),
+                Ok(output) => output,
                 Err(error) => {
-                    artifact_finalize_failed = true;
                     all_complete = false;
-                    artifact_finalize_error = Some(error.to_string());
                     log_recording_diagnostic(
                         &diagnostic_log,
                         format!(
@@ -6056,7 +6712,16 @@ fn recover_one_recording_session(
                     report
                         .errors
                         .push(format!("{}: {}", stored.candidate_id, error));
-                    (existing_output, false)
+                    // The fallback may be an incomplete destination from this failed attempt.
+                    update_recording_manifest(
+                        session,
+                        Some(&stored.recording_identifier),
+                        "RecoveryPending",
+                        None,
+                        None,
+                        Some(&error.to_string()),
+                    );
+                    continue;
                 }
             }
         } else {
@@ -6127,18 +6792,13 @@ fn recover_one_recording_session(
                 log_recording_diagnostic(&diagnostic_log, format!("RECOVERY WARNING: replacement was indexed, but {} could not be removed: {error}", previous.display()));
             }
         }
-        let recovered_status = if artifact_finalize_failed {
-            "RecoveryPending"
-        } else {
-            "Completed"
-        };
         update_recording_manifest(
             session,
             Some(&stored.recording_identifier),
-            recovered_status,
+            "Completed",
             Some(&output),
             Some(&fingerprint),
-            artifact_finalize_error.as_deref(),
+            None,
         );
         log_recording_diagnostic(
             &diagnostic_log,
@@ -6282,6 +6942,65 @@ mod recording_tests {
     }
 
     #[test]
+    fn dx_level_query_failure_only_means_absent_when_confirmed() {
+        assert!(parse_dx_level_query(false, b"", || Ok(true)).is_err());
+        assert!(parse_dx_level_query(false, b"", || {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .is_err());
+        let missing = parse_dx_level_query(false, b"", || Ok(false)).unwrap();
+        assert_eq!(missing, (true, false, String::new(), String::new()));
+        assert!(parse_dx_level_query(true, b"unexpected output", || Ok(false)).is_err());
+        assert_eq!(
+            parse_dx_level_query(true, b"    DXLevel_V1    REG_DWORD    0x62\r\n", || {
+                panic!("a valid registry value does not need a second query")
+            })
+            .unwrap(),
+            (true, true, "REG_DWORD".into(), "0x62".into())
+        );
+    }
+
+    #[test]
+    fn toolkit_close_and_reopen_restore_retained_profile_bytes() {
+        for closing_toolkit in [true, false] {
+            let root = recovery_test_root("retained-profile-entry");
+            let game = root.join("tf");
+            let pointer = root.join("active.json");
+            write_profile_fixture(&game);
+            let cfg_hash = profile_tree_fingerprint(&game.join("cfg"), &[]).unwrap();
+            let custom_hash = profile_tree_fingerprint(&game.join("custom"), &[]).unwrap();
+            let session = stage_recording_profile_at(
+                &game,
+                "fixture",
+                "tf2tk_test_nonexistent.exe",
+                &profile_test_settings(),
+                Vec::new(),
+                &pointer,
+            )
+            .unwrap();
+            fs::write(game.join("cfg/config.cfg"), "temporary recording binds").unwrap();
+            fs::write(game.join("cfg/video.txt"), "temporary video settings").unwrap();
+            let backup = session.backup_directory.join("cfg_original/config.cfg");
+            let original_cfg = fs::read(&backup).unwrap();
+            fs::write(&backup, "damaged backup").unwrap();
+
+            assert!(restore_retained_profile(&pointer, closing_toolkit).is_err());
+            assert!(pointer.is_file());
+            assert!(session.backup_directory.join("RESTORE_REQUIRED.txt").is_file());
+            assert_eq!(fs::read(game.join("cfg/config.cfg")).unwrap(), b"temporary recording binds");
+            fs::write(&backup, original_cfg).unwrap();
+
+            assert!(restore_retained_profile(&pointer, closing_toolkit).unwrap());
+            assert_eq!(profile_tree_fingerprint(&game.join("cfg"), &[]).unwrap(), cfg_hash);
+            assert_eq!(profile_tree_fingerprint(&game.join("custom"), &[]).unwrap(), custom_hash);
+            assert!(!pointer.exists());
+            assert!(!session.backup_directory.exists());
+            assert!(!restore_retained_profile(&pointer, closing_toolkit).unwrap());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn both_recording_modes_exclude_user_configs_and_restore_original_bytes() {
         for batch in [false, true] {
             let root = recovery_test_root(if batch { "batch-profile" } else { "manual-profile" });
@@ -6310,13 +7029,150 @@ mod recording_tests {
             if batch { assert!(batch_cfg.join("start.cfg").is_file()); }
             fs::write(game.join("cfg/config.cfg"), "recording binds").unwrap();
             fs::write(game.join("cfg/video.txt"), "recording video").unwrap();
+            fs::write(game.join("custom/new-file.txt"), "concurrent user edit").unwrap();
             restore_recording_profile_at(&session, &pointer).unwrap();
+            let archived = game.join("tf2_demo_toolkit_profile_changes/test");
+            assert_eq!(fs::read(archived.join("custom/new-file.txt")).unwrap(), b"concurrent user edit");
+            assert_eq!(fs::read(archived.join("cfg/config.cfg")).unwrap(), b"recording binds");
             assert_eq!(profile_tree_fingerprint(&game.join("cfg"), &temporary).unwrap(), cfg_hash);
             assert_eq!(profile_tree_fingerprint(&game.join("custom"), &[]).unwrap(), custom_hash);
             assert!(!pointer.exists());
             assert!(!session.backup_directory.exists());
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn restore_preflight_changed_backup_preserves_both_trees_until_repaired() {
+        for relative in ["cfg_original/config.cfg", "custom_original/hitsound/sound/ui/hitsound.wav",
+            "hitsounds_original/hitsound/sound/ui/hitsound.wav"] {
+            let root = recovery_test_root("restore-preflight-changed");
+            let game = root.join("tf");
+            let pointer = root.join("active.json");
+            write_profile_fixture(&game);
+            let session = stage_recording_profile_at(&game, "test", "tf2tk_test_nonexistent.exe",
+                &profile_test_settings(), vec![], &pointer).unwrap();
+            let changed = session.backup_directory.join(relative);
+            let original = fs::read(&changed).unwrap();
+            fs::write(&changed, b"external change or corruption").unwrap();
+            let current_cfg = profile_tree_fingerprint(&game.join("cfg"), &[]).unwrap();
+            let current_custom = profile_tree_fingerprint(&game.join("custom"), &[]).unwrap();
+            let backups = profile_tree_fingerprint(&session.backup_directory, &[]).unwrap();
+
+            assert!(restore_recording_profile_at(&session, &pointer).is_err());
+            assert!(pointer.is_file());
+            assert_eq!(profile_tree_fingerprint(&game.join("cfg"), &[]).unwrap(), current_cfg);
+            assert_eq!(profile_tree_fingerprint(&game.join("custom"), &[]).unwrap(), current_custom);
+            assert_eq!(profile_tree_fingerprint(&session.backup_directory, &[]).unwrap(), backups);
+            assert_eq!(fs::read(&changed).unwrap(), b"external change or corruption");
+
+            // Simulate the user resolving the discrepancy; ordinary recovery can retry.
+            fs::write(&changed, original).unwrap();
+            restore_recording_profile_at(&session, &pointer).unwrap();
+            assert!(!pointer.exists());
+            assert_eq!(fs::read(game.join("cfg/config.cfg")).unwrap(), b"bind q slot2");
+            assert_eq!(fs::read(game.join("custom/hitsound/sound/ui/hitsound.wav")).unwrap(), b"original hitsound");
+            restore_recording_profile_at(&session, &pointer).unwrap();
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn restore_preflight_missing_backup_does_not_consume_other_originals() {
+        let root = recovery_test_root("restore-preflight-missing");
+        let game = root.join("tf");
+        let pointer = root.join("active.json");
+        write_profile_fixture(&game);
+        let session = stage_recording_profile_at(&game, "test", "tf2tk_test_nonexistent.exe",
+            &profile_test_settings(), vec![], &pointer).unwrap();
+        let cfg_backup = session.backup_directory.join("cfg_original");
+        let retained = root.join("misplaced original cfg");
+        fs::rename(&cfg_backup, &retained).unwrap();
+        let current = profile_tree_fingerprint(&game.join("custom"), &[]).unwrap();
+        assert!(restore_recording_profile_at(&session, &pointer).is_err());
+        assert!(session.backup_directory.join("custom_original").is_dir());
+        assert_eq!(profile_tree_fingerprint(&game.join("custom"), &[]).unwrap(), current);
+        assert!(pointer.is_file());
+        fs::rename(&retained, &cfg_backup).unwrap();
+        restore_recording_profile_at(&session, &pointer).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_preflight_partial_restore_preserves_new_edits_and_remaining_backup() {
+        let root = recovery_test_root("restore-preflight-partial");
+        let game = root.join("tf");
+        let pointer = root.join("active.json");
+        write_profile_fixture(&game);
+        let session = stage_recording_profile_at(&game, "test", "tf2tk_test_nonexistent.exe",
+            &profile_test_settings(), vec![], &pointer).unwrap();
+        restore_original_directory(&game.join("cfg"), &session.backup_directory.join("cfg_original"), true).unwrap();
+        fs::write(game.join("cfg/config.cfg"), b"new user edit after interrupted recovery").unwrap();
+        assert!(restore_recording_profile_at(&session, &pointer).is_err());
+        assert!(session.backup_directory.join("custom_original").is_dir());
+        assert!(pointer.is_file());
+        assert_eq!(fs::read(game.join("cfg/config.cfg")).unwrap(), b"new user edit after interrupted recovery");
+        fs::write(game.join("cfg/config.cfg"), b"bind q slot2").unwrap();
+        restore_recording_profile_at(&session, &pointer).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_preflight_accepts_valid_partial_restoration_in_either_order() {
+        for (folder, backup) in [("cfg", "cfg_original"), ("custom", "custom_original")] {
+            let root = recovery_test_root("restore-preflight-valid-partial");
+            let game = root.join("tf");
+            let pointer = root.join("active.json");
+            write_profile_fixture(&game);
+            let cfg_hash = profile_tree_fingerprint(&game.join("cfg"), &[]).unwrap();
+            let custom_hash = profile_tree_fingerprint(&game.join("custom"), &[]).unwrap();
+            let session = stage_recording_profile_at(&game, "test", "tf2tk_test_nonexistent.exe",
+                &profile_test_settings(), vec![], &pointer).unwrap();
+            restore_original_directory(&game.join(folder), &session.backup_directory.join(backup), true).unwrap();
+            restore_recording_profile_at(&session, &pointer).unwrap();
+            assert_eq!(profile_tree_fingerprint(&game.join("cfg"), &[]).unwrap(), cfg_hash);
+            assert_eq!(profile_tree_fingerprint(&game.join("custom"), &[]).unwrap(), custom_hash);
+            assert!(!pointer.exists());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn restore_preflight_maps_temporary_exclusions_into_backup_tree() {
+        let root = recovery_test_root("restore-preflight-exclusions");
+        let game = root.join("tf");
+        let pointer = root.join("active.json");
+        write_profile_fixture(&game);
+        let temporary = game.join("cfg/tf2_demo_toolkit_batch/test");
+        fs::create_dir_all(&temporary).unwrap();
+        fs::write(temporary.join("start.cfg"), b"generated setup").unwrap();
+        let session = stage_recording_profile_at(&game, "test", "tf2tk_test_nonexistent.exe",
+            &profile_test_settings(), vec![temporary.clone()], &pointer).unwrap();
+        fs::write(session.backup_directory.join("cfg_original/tf2_demo_toolkit_batch/test/start.cfg"),
+            b"different generated content").unwrap();
+        restore_recording_profile_at(&session, &pointer).unwrap();
+        assert_eq!(fs::read(game.join("cfg/config.cfg")).unwrap(), b"bind q slot2");
+        assert!(!temporary.exists());
+        assert!(!pointer.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_preflight_preserves_legacy_recovery_without_fingerprints() {
+        let root = recovery_test_root("restore-preflight-legacy");
+        let game = root.join("tf");
+        let pointer = root.join("active.json");
+        write_profile_fixture(&game);
+        let mut session = stage_recording_profile_at(&game, "test", "tf2tk_test_nonexistent.exe",
+            &profile_test_settings(), vec![], &pointer).unwrap();
+        session.original_cfg_fingerprint = None;
+        session.original_custom_fingerprint = None;
+        write_active_profile(&session, &pointer).unwrap();
+        restore_recording_profile_at(&session, &pointer).unwrap();
+        assert_eq!(fs::read(game.join("cfg/config.cfg")).unwrap(), b"bind q slot2");
+        assert_eq!(fs::read(game.join("custom/hitsound/sound/ui/hitsound.wav")).unwrap(), b"original hitsound");
+        assert!(!pointer.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -6478,7 +7334,7 @@ mod recording_tests {
 
         session.validate().unwrap();
         assert_eq!(session.cues.len(), 2);
-        assert_eq!(session.cues[0].tags, vec!["confirmed airshot"]);
+        assert_eq!(session.cues[0].tags, vec!["Airshot"]);
         assert_eq!(session.cues[0].victims, vec!["Alice"]);
         assert!(session.cues[1].victims.is_empty());
         assert_eq!(session.whole_candidate_tags, vec!["multi kill"]);
@@ -6513,6 +7369,633 @@ mod recording_tests {
 
         assert_eq!(final_recording_outputs(&root), vec![video]);
         fs::remove_dir_all(root).expect("remove categorized output root");
+    }
+
+    fn reliability_candidate(root: &Path, demo_name: &str, bytes: &[u8]) -> Candidate {
+        let demo = root.join(demo_name);
+        fs::write(&demo, bytes).unwrap();
+        Candidate {
+            source_demo: demo.to_string_lossy().into_owned(),
+            candidate_id: "same-candidate".into(),
+            attacker_user_id: 7,
+            clip_start_tick: 100,
+            clip_end_tick: 200,
+            point_of_kill_ticks: vec![120, 180],
+            ..Candidate::default()
+        }
+    }
+
+    fn reliability_index(root: &Path) -> RecordingIndex {
+        RecordingIndex::load_from_path(&root.join("index.ndjson"), 1_000_000, 100)
+    }
+
+    fn reliability_video(root: &Path, name: &str) -> PathBuf {
+        let path = root.join("Videos").join("Multi Kill").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"fixture media bytes, not playable video").unwrap();
+        path
+    }
+
+    #[test]
+    fn identical_selected_rows_queue_once_without_merging_distinct_candidates() {
+        let root = recovery_test_root("duplicate-selected-rows");
+        let candidate = reliability_candidate(&root, "match.dem", b"fixture demo");
+        let mut distinct_candidate = candidate.clone();
+        distinct_candidate.candidate_id = "overlapping-candidate".into();
+        let mut distinct_perspective = candidate.clone();
+        distinct_perspective.demo_context.pov_player_user_id = Some(11);
+        let candidates = [
+            candidate.clone(),
+            candidate,
+            distinct_candidate,
+            distinct_perspective,
+        ];
+        let selected = [true; 4];
+        let index = reliability_index(&root);
+        let snapshot = index.selection_snapshot(&candidates, &selected);
+        assert_eq!(snapshot.recorded, [false; 4]);
+        for skip_recorded in [false, true] {
+            let queue = snapshot.candidates(skip_recorded);
+            assert_eq!(queue.len(), 3);
+            assert_eq!(queue[0].candidate_id, "same-candidate");
+            assert_eq!(queue[1].candidate_id, "overlapping-candidate");
+            assert_eq!(queue[2].demo_context.pov_player_user_id, Some(11));
+        }
+        let settings = AppSettings {
+            recording_output_directory: root.clone(),
+            ..AppSettings::default()
+        };
+        let estimate = estimate_recording_space(&candidates, &settings).unwrap();
+        let queued_estimate =
+            estimate_recording_space(&snapshot.candidates(false), &settings).unwrap();
+        assert_eq!(estimate.clip_count, 3);
+        assert_eq!(estimate.frame_count, queued_estimate.frame_count);
+        assert_eq!(estimate.required_free_bytes, queued_estimate.required_free_bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reliability_foreign_recording_token_cannot_fall_back_to_matching_ticks() {
+        let root = recovery_test_root("foreign-recording-token");
+        let a = reliability_candidate(&root, "a.dem", b"demo A");
+        let b = reliability_candidate(&root, "b.dem", b"demo B");
+        let key = recording_key(&a).unwrap();
+        let video = reliability_video(&root, &format!(
+            "a__same-candidate__t100-200__k{}.mp4", recording_key_token(&key)
+        ));
+        let mut index = reliability_index(&root);
+        assert_eq!(index.reconcile_output_root(&[b.clone()], &root), 0);
+        assert!(!index.is_recorded_indexed(&b));
+        assert_eq!(index.reconcile_output_root(&[a.clone()], &root), 1);
+        assert!(index.is_recorded_indexed(&a));
+        assert!(video.is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reliability_recording_token_requires_an_exact_field() {
+        let root = recovery_test_root("recording-token-boundary");
+        let candidate = reliability_candidate(&root, "demo.dem", b"demo");
+        let key = recording_key(&candidate).unwrap();
+        for suffix in ["f", "-other", "_invalid"] {
+            let path = reliability_video(&root, &format!(
+                "demo__same-candidate__t100-200__k{}{suffix}.mp4", recording_key_token(&key)
+            ));
+            let mut index = reliability_index(&root);
+            assert_eq!(index.reconcile_output_root(&[candidate.clone()], &root), 0, "{suffix}");
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reliability_legacy_and_suffixed_outputs_remain_discoverable() {
+        for name_kind in ["legacy", "modern", "suffix", "frames"] {
+            let root = recovery_test_root(name_kind);
+            let candidate = reliability_candidate(&root, "demo.dem", b"demo");
+            let key = recording_key(&candidate).unwrap();
+            let base = format!("demo__same-candidate__t100-200__k{}", recording_key_token(&key));
+            if name_kind == "frames" {
+                let frames = root.join("Image Sequences").join(&base).join("Frames");
+                fs::create_dir_all(&frames).unwrap();
+                fs::write(frames.join("00001.tga"), b"frame fixture").unwrap();
+            } else {
+                let name = match name_kind {
+                    "legacy" => "001_same-candidate_t100-200.mp4".into(),
+                    "suffix" => format!("{base}_2.mp4"),
+                    _ => format!("{base}.mp4"),
+                };
+                reliability_video(&root, &name);
+            }
+            let mut index = reliability_index(&root);
+            assert_eq!(index.reconcile_output_root(&[candidate.clone()], &root), 1, "{name_kind}");
+            assert_eq!(index.reconcile_output_root(&[candidate.clone()], &root), 0);
+            assert!(reliability_index(&root).is_recorded_indexed(&candidate));
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn reliability_failed_index_write_does_not_publish_recorded_status() {
+        let root = recovery_test_root("failed-index-write");
+        let candidate = reliability_candidate(&root, "demo.dem", b"demo");
+        let video = reliability_video(&root, "video.mp4");
+        let mut index = reliability_index(&root);
+        // A directory at the index filename fails portably, even when tests run as root.
+        fs::create_dir(&index.path).unwrap();
+        assert!(index.register(&candidate, video.clone()).is_err());
+        assert!(!index.is_recorded_indexed(&candidate));
+        assert!(video.is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reliability_old_false_match_is_not_recorded_or_a_replacement_target() {
+        let root = recovery_test_root("old-false-match");
+        let a = reliability_candidate(&root, "a.dem", b"demo A");
+        let b = reliability_candidate(&root, "b.dem", b"demo B");
+        let key = recording_key(&a).unwrap();
+        let video = reliability_video(&root, &format!(
+            "a__same-candidate__t100-200__k{}.mp4", recording_key_token(&key)
+        ));
+        let mut index = reliability_index(&root);
+        // Reproduce an index persisted by the old name/tick fallback.
+        index.register(&b, video.clone()).unwrap();
+        let reloaded = reliability_index(&root);
+        assert!(!reloaded.is_recorded_indexed(&b));
+        assert!(reloaded.existing_outputs(&b).is_empty());
+        assert!(video.exists());
+        // Repair by discovering the correctly attributed output, without deleting data.
+        assert_eq!(index.reconcile_output_root(&[a.clone(), b.clone()], &root), 1);
+        assert!(index.is_recorded_indexed(&a));
+        assert!(!index.is_recorded_indexed(&b));
+        let b_key = recording_key(&b).unwrap();
+        reliability_video(&root, &format!(
+            "b__same-candidate__t100-200__k{}.mp4", recording_key_token(&b_key)
+        ));
+        assert_eq!(index.reconcile_output_root(&[b.clone()], &root), 1);
+        assert!(reliability_index(&root).is_recorded_indexed(&b));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reliability_selection_refreshes_deleted_outputs_and_preserves_choices() {
+        let root = recovery_test_root("selection-refresh");
+        let mut candidates = Vec::new();
+        let mut index = reliability_index(&root);
+        let mut videos = Vec::new();
+        for (number, bytes) in [b"first".as_slice(), b"second", b"third"].iter().enumerate() {
+            let mut candidate = reliability_candidate(&root, &format!("{number}.dem"), bytes);
+            candidate.candidate_id = format!("candidate-{number}");
+            let video = reliability_video(&root, &format!("{number}.mp4"));
+            index.register(&candidate, video.clone()).unwrap();
+            videos.push(video);
+            candidates.push(candidate);
+        }
+        let selected = vec![true, true, false];
+        let all_recorded = index.selection_snapshot(&candidates, &selected);
+        assert_eq!(all_recorded.recorded_count(), 2);
+        assert!(all_recorded.candidates(true).is_empty());
+        assert_eq!(all_recorded.candidates(false).len(), 2);
+
+        fs::remove_file(&videos[0]).unwrap();
+        let mixed = index.selection_snapshot(&candidates, &selected);
+        assert_eq!(mixed.recorded, vec![false, true, true]);
+        assert_eq!(mixed.recorded_count(), 1);
+        assert_eq!(mixed.candidates(true)[0].candidate_id, "candidate-0");
+        assert_eq!(mixed.candidates(false).len(), 2);
+        // No/Yes/Cancel decisions do not change the underlying user's selection.
+        assert_eq!(selected, vec![true, true, false]);
+        assert_eq!(mixed.candidates(true).len(), 1);
+        assert!(index.selection_snapshot(&candidates, &[]).candidates(false).is_empty());
+
+        // Empty artifacts are not recorded, just like absent artifacts.
+        fs::write(&videos[1], b"").unwrap();
+        let none_recorded = index.selection_snapshot(&candidates, &selected);
+        assert_eq!(none_recorded.recorded_count(), 0);
+        assert_eq!(none_recorded.candidates(true).len(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reliability_copied_demo_and_renamed_media_keep_their_recording() {
+        let root = recovery_test_root("relocated-output");
+        let candidate = reliability_candidate(&root, "original.dem", b"portable demo content");
+        let old_output = reliability_video(&root, "original.mp4");
+        let mut index = reliability_index(&root);
+        index.register(&candidate, old_output.clone()).unwrap();
+        let copy = reliability_candidate(&root, "copied.dem", b"portable demo content");
+        assert!(index.is_recorded_indexed(&copy));
+
+        let alternate = root.join("other output root");
+        let renamed = alternate.join("Videos").join("My renamed clip.mp4");
+        fs::create_dir_all(renamed.parent().unwrap()).unwrap();
+        fs::rename(&old_output, &renamed).unwrap();
+        assert!(!index.is_recorded_indexed(&copy));
+        index.reconcile_output_root(&[copy.clone()], &alternate);
+        assert!(index.is_recorded_indexed(&copy));
+        assert!(reliability_index(&root).is_recorded_indexed(&candidate));
+        assert_eq!(index.existing_outputs(&copy), vec![renamed]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reliability_legacy_index_keys_remain_readable() {
+        let root = recovery_test_root("legacy-index-key");
+        let candidate = reliability_candidate(&root, "old.dem", b"legacy demo");
+        let output = reliability_video(&root, "001_same-candidate_t100-200.mp4");
+        let mut index = reliability_index(&root);
+        index.store_entry(RecordingEntry {
+            recording_key: legacy_recording_key(&candidate).unwrap(),
+            output_path: output.clone(),
+            ..RecordingEntry::default()
+        }).unwrap();
+        assert!(reliability_index(&root).is_recorded_indexed(&candidate));
+        assert_eq!(index.existing_outputs(&candidate), vec![output]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reconciliation_skips_foreign_tokens_and_ambiguous_fingerprint_matches() {
+        let root = recovery_test_root("reconciliation-fingerprint-identity");
+        let candidate = reliability_candidate(&root, "a.dem", b"demo A");
+        let foreign_candidate = reliability_candidate(&root, "b.dem", b"demo B");
+        let foreign_key = recording_key(&foreign_candidate).unwrap();
+        let original = reliability_video(&root, "original.mp4");
+        let mut index = reliability_index(&root);
+        index.register(&candidate, original.clone()).unwrap();
+        let fingerprint = file_fingerprint(&original).unwrap();
+        fs::rename(&original, root.join("preserved.mp4")).unwrap();
+
+        let foreign = reliability_video(&root, &format!(
+            "b__same-candidate__t100-200__k{}.mp4", recording_key_token(&foreign_key)
+        ));
+        assert_eq!(file_fingerprint(&foreign).unwrap(), fingerprint);
+        let before = fs::read(&index.path).unwrap();
+        let candidates = std::slice::from_ref(&candidate);
+        assert_eq!(index.reconcile_output_root(candidates, &root), 0);
+        assert_eq!(fs::read(&index.path).unwrap(), before);
+        assert!(!reliability_index(&root).is_recorded_indexed(&candidate));
+
+        let renamed = reliability_video(&root, "renamed.mp4");
+        let duplicate = reliability_video(&root, "another-copy.mp4");
+        assert_eq!(index.reconcile_output_root(candidates, &root), 0);
+        assert_eq!(fs::read(&index.path).unwrap(), before);
+        assert!(!reliability_index(&root).is_recorded_indexed(&candidate));
+
+        fs::rename(&duplicate, root.join("another-copy.mp4")).unwrap();
+        index.reconcile_output_root(candidates, &root);
+        let mut reloaded = reliability_index(&root);
+        assert_eq!(reloaded.existing_outputs(&candidate), [renamed.clone()]);
+        let after = fs::read(&index.path).unwrap();
+        assert!(after.starts_with(&before));
+        assert_ne!(after, before);
+        assert_eq!(reloaded.reconcile_output_root(candidates, &root), 0);
+        assert_eq!(fs::read(&index.path).unwrap(), after);
+        assert_eq!(file_fingerprint(&renamed).unwrap(), fingerprint);
+        assert_eq!(file_fingerprint(&foreign).unwrap(), fingerprint);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reconciliation_cannot_supersede_newer_entry_with_either_discovery_method() {
+        for by_name in [false, true] {
+            let root = recovery_test_root("reconciliation-stale-index");
+            let candidate = reliability_candidate(&root, "a.dem", b"demo A");
+            let key = recording_key(&candidate).unwrap();
+            let old = reliability_video(&root, "original.mp4");
+            let mut index = reliability_index(&root);
+            index.register(&candidate, old.clone()).unwrap();
+            let alternate = root.join("prior-output");
+            let name = if by_name {
+                format!("a__same-candidate__t100-200__k{}.mp4", recording_key_token(&key))
+            } else {
+                "renamed-original.mp4".into()
+            };
+            let relocated = reliability_video(&alternate, &name);
+            fs::rename(&old, root.join("preserved.mp4")).unwrap();
+            let discoveries = index.scan_output_root(std::slice::from_ref(&candidate), &alternate);
+            assert_eq!(discoveries.0.len(), 1);
+            assert_eq!(discoveries.0[0].entry.output_path, relocated);
+            assert_eq!(discoveries.0[0].found_by_name, by_name);
+
+            let newer = reliability_video(&root.join("current-output"), "completed-newer.mp4");
+            fs::write(&newer, b"newer completed recording").unwrap();
+            let mut writer = reliability_index(&root);
+            writer.register(&candidate, newer.clone()).unwrap();
+            let after_newer = fs::read(&index.path).unwrap();
+            assert_eq!(index.commit_reconciliation(discoveries), 0);
+            assert_eq!(index.existing_outputs(&candidate), [newer.clone()]);
+            assert_eq!(reliability_index(&root).existing_outputs(&candidate), [newer]);
+            assert_eq!(fs::read(&index.path).unwrap(), after_newer);
+            assert!(relocated.is_file());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn reconciliation_cannot_relink_a_legacy_key_after_portable_recording() {
+        let root = recovery_test_root("reconciliation-legacy-stale");
+        let candidate = reliability_candidate(&root, "a.dem", b"demo A");
+        let legacy_key = legacy_recording_key(&candidate).unwrap();
+        let old = reliability_video(&root, "original.mp4");
+        let mut index = reliability_index(&root);
+        index.store_entry(RecordingEntry {
+            recording_key: legacy_key.clone(),
+            output_path: old.clone(),
+            output_fingerprint: file_fingerprint(&old).unwrap(),
+            ..RecordingEntry::default()
+        }).unwrap();
+        let alternate = root.join("old-output");
+        reliability_video(&alternate, "renamed-original.mp4");
+        fs::rename(&old, root.join("preserved.mp4")).unwrap();
+        let discoveries = index.scan_output_root(std::slice::from_ref(&candidate), &alternate);
+        assert_eq!(discoveries.0.len(), 1);
+        assert_eq!(discoveries.0[0].entry.recording_key, legacy_key);
+
+        let newer = reliability_video(&root, "newer-portable.mp4");
+        let mut writer = reliability_index(&root);
+        writer.register(&candidate, newer.clone()).unwrap();
+        let after_newer = fs::read(&index.path).unwrap();
+        assert_eq!(index.commit_reconciliation(discoveries), 0);
+        let reloaded = reliability_index(&root);
+        assert_eq!(reloaded.entries[&legacy_key].output_path, old);
+        assert_eq!(reloaded.existing_outputs(&candidate), [newer]);
+        assert_eq!(fs::read(&index.path).unwrap(), after_newer);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reconciliation_rejects_a_discovered_file_changed_before_commit() {
+        let root = recovery_test_root("reconciliation-changed-media");
+        let candidate = reliability_candidate(&root, "a.dem", b"demo A");
+        let old = reliability_video(&root, "original.mp4");
+        let mut index = reliability_index(&root);
+        index.register(&candidate, old.clone()).unwrap();
+        fs::rename(&old, root.join("preserved.mp4")).unwrap();
+        let relocated = reliability_video(&root, "renamed-original.mp4");
+        let discoveries = index.scan_output_root(std::slice::from_ref(&candidate), &root);
+        assert_eq!(discoveries.0.len(), 1);
+
+        let different = b"changed after the scan";
+        fs::write(&relocated, different).unwrap();
+        let baseline = fs::read(&index.path).unwrap();
+        assert_eq!(index.commit_reconciliation(discoveries), 0);
+        assert_eq!(fs::read(&index.path).unwrap(), baseline);
+        assert!(!reliability_index(&root).is_recorded_indexed(&candidate));
+        assert_eq!(fs::read(relocated).unwrap(), different);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recording_selection_detects_different_rows_with_the_same_recorded_count() {
+        let root = recovery_test_root("recording-prompt-changed-set");
+        let candidates = [
+            reliability_candidate(&root, "a.dem", b"demo A"),
+            reliability_candidate(&root, "b.dem", b"demo B"),
+        ];
+        let a = reliability_video(&root, "a.mp4");
+        let b = reliability_video(&root, "b.mp4");
+        let mut index = reliability_index(&root);
+        index.register(&candidates[0], a.clone()).unwrap();
+        index.register(&candidates[1], b.clone()).unwrap();
+        fs::rename(&b, root.join("temporarily-missing-b.mp4")).unwrap();
+        let before = index.selection_snapshot(&candidates, &[true, true]);
+        assert!(before.same_selected_recordings(&index.selection_snapshot(&candidates, &[true, true])));
+
+        fs::rename(&a, root.join("temporarily-missing-a.mp4")).unwrap();
+        fs::rename(root.join("temporarily-missing-b.mp4"), &b).unwrap();
+        let after = index.selection_snapshot(&candidates, &[true, true]);
+        assert_eq!(before.recorded, [true, false]);
+        assert_eq!(after.recorded, [false, true]);
+        assert_eq!(before.recorded_count(), after.recorded_count());
+        assert!(!before.same_selected_recordings(&after));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reconciliation_appends_after_a_truncated_index_row() {
+        let root = recovery_test_root("reconciliation-truncated-row");
+        let candidate = reliability_candidate(&root, "demo.dem", b"demo");
+        reliability_video(&root, "001_same-candidate_t100-200.mp4");
+        let mut index = reliability_index(&root);
+        let prefix = b"{\"incomplete\":";
+        fs::write(&index.path, prefix).unwrap();
+        assert_eq!(index.reconcile_output_root(&[candidate.clone()], &root), 1);
+        assert!(reliability_index(&root).is_recorded_indexed(&candidate));
+        assert!(fs::read(&index.path).unwrap().starts_with(prefix));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn encoded_video_transfer_interruption_leaves_no_new_output() {
+        assert_encoded_video_transfer_retry(false);
+    }
+
+    #[test]
+    fn encoded_video_transfer_interruption_preserves_existing_output() {
+        assert_encoded_video_transfer_retry(true);
+    }
+
+    fn assert_encoded_video_transfer_retry(existing_output: bool) {
+        let root = recovery_test_root("encoded-transfer");
+        let source = root.join("source.mp4");
+        let output_root = root.join("output");
+        let category = output_root.join("Videos/Uncategorized");
+        fs::create_dir_all(&category).unwrap();
+        let destination = category.join("clip.mp4");
+        let complete_bytes = b"complete muxed video fixture";
+        fs::write(&source, complete_bytes).unwrap();
+        if existing_output {
+            fs::write(&destination, b"old recording fixture").unwrap();
+        }
+
+        for _ in 0..2 {
+            let result = copy_encoded_recording(&source, &destination, |_, copy_target| {
+                fs::write(copy_target, b"partial bytes")?;
+                Err(io::Error::other("simulated interrupted copy"))
+            });
+            assert_eq!(result.unwrap_err().to_string(), "simulated interrupted copy");
+            assert_eq!(fs::read(&source).unwrap(), complete_bytes);
+            if existing_output {
+                assert_eq!(fs::read(&destination).unwrap(), b"old recording fixture");
+            } else {
+                assert!(!output_still_exists(&destination), "partial copy became a recording");
+                assert!(final_recording_outputs(&output_root).is_empty());
+            }
+            assert_eq!(fs::read_dir(&category).unwrap().count(), usize::from(existing_output));
+        }
+
+        copy_encoded_recording(&source, &destination, |from, to| {
+            let copied = fs::copy(from, to)?;
+            if existing_output {
+                assert_eq!(fs::read(&destination).unwrap(), b"old recording fixture");
+            } else {
+                assert!(!destination.exists());
+            }
+            assert_eq!(fs::read(&source).unwrap(), complete_bytes);
+            Ok(copied)
+        })
+        .unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), complete_bytes);
+        assert!(!source.exists());
+        assert_eq!(fs::read_dir(&category).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn image_finalization_only_moves_matching_capture_files() {
+        let root = recovery_test_root("image-capture-files");
+        let game = root.join("tf");
+        fs::create_dir(&game).unwrap();
+        let frames = root.join("output/Frames");
+        let audio = root.join("output/Audio");
+        let clip = prepared_clip_from_manifest(&StoredRecordingClip {
+            candidate_id: "image-fixture".into(),
+            recording_identifier: "image-fixture".into(),
+            native_capture_base: "capture".into(),
+            frames_path: Some(frames.clone()),
+            audio_path: Some(audio.clone()),
+            ..StoredRecordingClip::default()
+        });
+        fs::write(game.join("capture0001.tga"), b"frame").unwrap();
+        fs::write(game.join("capture.wav"), b"audio").unwrap();
+        let unrelated = game.join("capture_notes.txt");
+        fs::write(&unrelated, b"notes").unwrap();
+        let matching_directory = game.join("capture_old.tga");
+        fs::create_dir(&matching_directory).unwrap();
+
+        let output = finalize_image_sequence(&clip, &game).unwrap();
+        assert_eq!(output, root.join("output"));
+        assert_eq!(fs::read(frames.join("frame0001.tga")).unwrap(), b"frame");
+        assert_eq!(fs::read(audio.join("image-fixture.wav")).unwrap(), b"audio");
+        assert_eq!(fs::read(unrelated).unwrap(), b"notes");
+        assert!(matching_directory.is_dir());
+        assert_eq!(fs::read_dir(&frames).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_image_manifest_without_capture_prefix_does_not_claim_files() {
+        let root = recovery_test_root("image-capture-missing-prefix");
+        let clip = prepared_clip_from_manifest(&StoredRecordingClip::default());
+        let settings = AppSettings {
+            recording_format: "TGA Image Sequence".into(),
+            ..AppSettings::default()
+        };
+        let unrelated = root.join("other_capture0001.tga");
+        fs::write(&unrelated, b"frame").unwrap();
+        assert!(!capture_artifacts_exist(&clip, &root, &settings));
+        assert_eq!(fs::read(unrelated).unwrap(), b"frame");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_finalize_failure_does_not_index_a_fallback() {
+        assert_failed_recovery_preserves_recordings(false);
+    }
+
+    #[test]
+    fn recovery_finalize_failure_does_not_replace_previous_output() {
+        assert_failed_recovery_preserves_recordings(true);
+    }
+
+    fn assert_failed_recovery_preserves_recordings(replace_existing: bool) {
+        let root = recovery_test_root("failed-finalization");
+        let session = root.join("tf2_demo_toolkit_batch_pending");
+        let game = root.join("tf");
+        fs::create_dir_all(&session).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        let capture_base = image_sequence::capture_base("tf2_demo_toolkit_batch_pending", 1);
+        let source_frame = game.join(format!("{capture_base}0000.tga"));
+        fs::write(&source_frame, b"source frame fixture").unwrap();
+        let fallback = root.join("fallback.tga");
+        fs::write(&fallback, b"fallback fixture").unwrap();
+        let previous = root.join("previous.tga");
+        let recording_index_path = root.join("index.ndjson");
+        let recording_key = "recovery-fixture-key";
+        if replace_existing {
+            fs::write(&previous, b"previous recording fixture").unwrap();
+            reliability_index(&root)
+                .store_entry(RecordingEntry {
+                    recording_key: recording_key.into(),
+                    candidate_id: "recovery-fixture".into(),
+                    output_path: previous.clone(),
+                    ..RecordingEntry::default()
+                })
+                .unwrap();
+        }
+        let original_index = replace_existing.then(|| fs::read(&recording_index_path).unwrap());
+
+        let manifest_path = session.join("recording_manifest.json");
+        write_json_atomic(
+            &manifest_path,
+            &json!({
+                "output_format": "TGA Image Sequence",
+                "game_directory": game,
+                "image_completion_version": image_sequence::VERSION,
+                "clips": [{
+                    "order": 1,
+                    "candidate_id": "recovery-fixture",
+                    "recording_key": recording_key,
+                    "recording_identifier": "fixture-identifier",
+                    "native_capture_base": capture_base,
+                    "expected_output_path": fallback,
+                    "replace_existing": replace_existing,
+                    "status": "Capturing"
+                }]
+            }),
+        )
+        .unwrap();
+        fs::write(
+            session.join("tf2_console.log"),
+            format!("TF2FRAG_IMAGE_START_{capture_base}\nTF2FRAG_IMAGE_END_{capture_base}\nStopped recording movie...\nTF2FRAG_IMAGE_FINALIZED_{capture_base}\n"),
+        ).unwrap();
+
+        let settings = AppSettings::default();
+        let expected_error = "invalid image sequence destination";
+        for _ in 0..2 {
+            let mut report = RecordingRecoveryReport::default();
+            recover_one_recording_session_with_index(
+                &session,
+                &settings,
+                &mut report,
+                &recording_index_path,
+            );
+            assert_eq!(report.errors, [format!("recovery-fixture: {expected_error}")]);
+            assert_eq!(report.retained_sessions, 1);
+            assert_eq!(report.removed_sessions, 0);
+            assert_eq!(report.recovered_clips, 0);
+
+            let index = reliability_index(&root);
+            if replace_existing {
+                assert_eq!(index.entries[recording_key].output_path, previous);
+                assert_eq!(fs::read(&previous).unwrap(), b"previous recording fixture");
+                assert_eq!(
+                    fs::read(&recording_index_path).unwrap().as_slice(),
+                    original_index.as_deref().unwrap()
+                );
+            } else {
+                assert!(index.entries.is_empty(), "failed recovery indexed the fallback");
+                assert!(!recording_index_path.exists());
+            }
+            assert_eq!(report.indexed_clips, 0);
+
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+            let clip = &manifest["clips"][0];
+            assert_eq!(manifest["batch_status"], "RecoveryPending");
+            assert_eq!(clip["status"], "RecoveryPending");
+            assert_eq!(clip["error"], expected_error);
+            assert!(clip.get("actual_output_path").is_none());
+            assert!(clip.get("output_fingerprint").is_none());
+            let diagnostics = fs::read_to_string(session.join("hlae_recording_diagnostics.log"))
+                .unwrap();
+            assert!(diagnostics.contains(expected_error));
+            assert_eq!(fs::read(&source_frame).unwrap(), b"source frame fixture");
+            assert_eq!(fs::read(&fallback).unwrap(), b"fallback fixture");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -6878,6 +8361,27 @@ mod recording_tests {
     }
 
     #[test]
+    fn zero_padding_keeps_the_single_kill_between_batch_start_and_stop() {
+        let kill_tick = 20_499;
+        let settings = AppSettings { lead_seconds: 0, outro_seconds: 0, ..AppSettings::default() };
+        let candidate = Candidate {
+            candidate_id: "zero-padding".into(),
+            clip_start_tick: 20_409,
+            clip_end_tick: 20_544,
+            point_of_kill_ticks: vec![kill_tick],
+            ..Candidate::default()
+        };
+        let (start, end) = clip_window(&candidate, &settings);
+        let batch_start = start + 1;
+        assert!(batch_start < kill_tick && kill_tick < end, "batch actions {batch_start}..{end}, kill {kill_tick}");
+        let vdm = vdm_text(&[(1, candidate.clone())], "fixture", None, &settings).unwrap();
+        assert!(vdm.contains(&format!("name \"Start clip\"\n        starttick \"{batch_start}\"")));
+        assert!(vdm.contains(&format!("name \"Stop clip\"\n        starttick \"{end}\"")));
+        let padded = AppSettings { lead_seconds: 1, outro_seconds: 1, ..AppSettings::default() };
+        assert_eq!(clip_window(&candidate, &padded), (kill_tick - 67, kill_tick + 67));
+    }
+
+    #[test]
     fn manual_hlae_vdm_pauses_after_seeking_to_selected_start() {
         let vdm = manual_hlae_vdm_text(&Candidate::default(), 500);
         assert!(!vdm.contains("skiptotick"));
@@ -7042,6 +8546,51 @@ mod recording_tests {
     }
 
     #[test]
+    fn approved_batch_settings_keep_portable_identity_and_discovery() {
+        assert_eq!(batch_option_prefix("-high -threads 4").unwrap(), "-high -threads 4 ");
+        assert_eq!(batch_option_prefix("").unwrap(), "");
+        assert!(batch_option_prefix("+playdemo test").is_err());
+        let root = recovery_test_root("batch-settings");
+        let mut candidate = reliability_candidate(&root, "sample.dem", b"demo content");
+        candidate.kills = vec![json!({"victim_user_id":7}), json!({"victim_user_id":7})];
+        let key = recording_key(&candidate).unwrap();
+        for format in ["MP4 - Standard", "AVI - Raw", "MOV - DNxHR", "TGA Image Sequence", "JPG Image Sequence"] {
+            let folder = root.join(format);
+            let mut settings = AppSettings {
+                recording_output_directory: folder.clone(),
+                recording_format: format.to_owned(),
+                batch_group_victims: true,
+                batch_short_names: true,
+                ..Default::default()
+            };
+            let prepare = |s: &AppSettings| prepare_recording_clips(
+                std::slice::from_ref(&candidate), "test", &root, s, false,
+            ).unwrap().remove(0);
+            let first = prepare(&settings);
+            assert_eq!(first.recording_key, key);
+            assert!(first.recording_identifier.contains("_t120__k"));
+            assert!(first.final_output_path.parent().unwrap().ends_with("1 victim"));
+            let output = &first.final_output_path;
+            let artifact = if format.contains("Image") {
+                output.join("Frames/frame0001.jpg")
+            } else { output.clone() };
+            fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+            fs::write(&artifact, b"sample").unwrap();
+            assert_eq!(final_recording_outputs(&folder), [output.clone()]);
+            assert!(prepare(&settings).recording_identifier.ends_with("_2"));
+            settings.batch_group_victims = false;
+            settings.batch_short_names = false;
+            let old = prepare(&settings);
+            assert_eq!(old.recording_key, key);
+            assert!(old.recording_identifier.starts_with("sample__"));
+            if format.contains("Image") {
+                assert!(old.final_output_path.parent().unwrap().ends_with("Image Sequences"));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn output_identifier_does_not_reuse_batch_names() {
         let root = std::env::temp_dir().join(format!(
             "tf2frag-recording-identifier-test-{}",
@@ -7050,12 +8599,12 @@ mod recording_tests {
         let base = "demo__candidate__t900-1200__k1234567890abcdef";
         let mut reserved = HashSet::new();
 
-        let first = unique_recording_identifier(&root, "Confirmed Airshot", base, true, "mp4", &reserved);
+        let first = unique_recording_identifier(&root, "Confirmed Airshot", base, true, "mp4", &reserved).unwrap();
         assert_eq!(first, base);
         assert!(!first.contains("__cam"));
 
         reserved.insert(first);
-        let second = unique_recording_identifier(&root, "Confirmed Airshot", base, true, "mp4", &reserved);
+        let second = unique_recording_identifier(&root, "Confirmed Airshot", base, true, "mp4", &reserved).unwrap();
         assert_eq!(second, format!("{base}_2"));
     }
 

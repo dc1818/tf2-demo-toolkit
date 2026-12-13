@@ -1,3 +1,4 @@
+mod edits;
 pub mod guide;
 mod rcon;
 mod ui;

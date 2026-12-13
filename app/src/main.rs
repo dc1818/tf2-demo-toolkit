@@ -2,11 +2,16 @@
 #![recursion_limit = "256"]
 
 mod paths;
+mod candidate_preview;
+mod motion;
 mod analyzer;
 mod guide;
 mod guide_ui;
 mod director_guide_ui;
+mod output_plan;
+mod keyframe_plan;
 mod item_schema;
+mod events_txt;
 mod batch;
 mod demo_playback;
 mod models;
@@ -14,6 +19,8 @@ mod preflight;
 mod parse_exports;
 mod recording;
 mod scheduler;
+#[cfg(test)]
+mod candidate_drag_tests;
 
 use crate::{
     batch::{BatchController, ProgressEvent},
@@ -22,7 +29,7 @@ use crate::{
         estimate_recording_space, latest_recording_session, launch_hlae_batch,
         launch_manual_hlae_candidate, preview_candidate,
         recover_interrupted_profile, recover_recording_sessions, shutdown_active_recording,
-        RecordingIndex, RecordingProgress, RecordingProgressSink,
+        RecordingIndex, RecordingProgress, RecordingProgressSink, RecordingReconciliation,
     },
     scheduler::PerformanceProfile,
 };
@@ -211,7 +218,7 @@ fn humanize_weapon(value: &str) -> String {
 
 fn friendly_tag(value: &str) -> String {
     match value {
-        "confirmed_airshot" => "confirmed airshot".into(),
+        "confirmed_airshot" => "Airshot".into(),
         "high_velocity" => "High Velocity".into(),
         "direct_airshot" => "direct-hit airshot".into(),
         "long_flight_airshot" => "long-flight airshot".into(),
@@ -224,6 +231,7 @@ fn friendly_tag(value: &str) -> String {
         "double_donk" => "double donk".into(),
         "market_garden" => "Market Garden".into(),
         "medic_pick" => "Medic pick".into(),
+        "planted_sticky_kill" => "planted sticky kill".into(),
         "uber_drop" => "Über drop".into(),
         "medic_force" => "forced enemy Über".into(),
         "demoman_pick" => "Demoman pick".into(),
@@ -317,7 +325,7 @@ fn friendly_score_reason(value: &str) -> String {
         "medic_pick" => "Medic pick".into(),
         "confirmed_uber_drop" => "Medic killed with Über ready".into(),
         "demoman_pick" => "Demoman pick".into(),
-        "state_confirmed_airshot" => "Confirmed airshot from player and projectile state".into(),
+        "state_confirmed_airshot" => "Airshot from player and projectile state".into(),
         "direct_airshot_proximity" => "Direct-hit airshot".into(),
         "long_flight_airshot" => "Long-flight airshot".into(),
         "relative_height_airshot_style" => "Relative height and upward aim bonus".into(),
@@ -328,7 +336,7 @@ fn friendly_score_reason(value: &str) -> String {
         "additional_kills" => "Additional unique victims".into(),
         "three_kill" => "Three-kill sequence bonus".into(),
         "four_kill_plus" => "Four-or-more-kill sequence bonus".into(),
-        "multiple_confirmed_airshots" => "Multiple confirmed airshots".into(),
+        "multiple_confirmed_airshots" => "Multiple airshots".into(),
         "sequence_finished_enemy_team" => "Sequence eliminated every remaining enemy".into(),
         "enemy_medic_forced_uber_after_sequence" => {
             "Sequence forced the enemy Medic to Über".into()
@@ -410,7 +418,7 @@ fn kill_notes(kill: &serde_json::Value) -> Vec<String> {
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     if airborne && airshot_eligible {
-        notes.push("confirmed airshot".into());
+        notes.push("Airshot".into());
     }
     if airborne
         && projectile
@@ -445,7 +453,7 @@ fn kill_notes(kill: &serde_json::Value) -> Vec<String> {
         .get("rocket_jump_victim")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
-        && !notes.iter().any(|note| note == "confirmed airshot")
+        && !notes.iter().any(|note| note == "Airshot")
     {
         notes.push("rocket-jumping opponent".into());
     }
@@ -736,6 +744,13 @@ fn filter_summary(selected: &BTreeSet<String>, plural: &str) -> String {
     }
 }
 
+fn class_summary(classes: &BTreeSet<String>) -> String {
+    if classes.is_empty() {
+        return "All classes".into();
+    }
+    classes.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
+}
+
 fn filter_dropdown_width(values: &BTreeSet<String>, minimum: i32, supporting_text: &[&str]) -> i32 {
     let longest = values
         .iter()
@@ -753,54 +768,7 @@ fn candidate_tags_width(rows: &[CandidateRow]) -> i32 {
         .map(|row| row.tag_width)
         .max()
         .unwrap_or_default();
-    160.max(longest)
-}
-
-fn candidate_tag_groups(candidate: &Candidate) -> Vec<CandidateTagGroup> {
-    let mut groups: Vec<(String, String)> = candidate
-        .tick_tags
-        .iter()
-        .filter(|group| !group.tags.is_empty())
-        .map(|group| {
-            (
-                format!("TICK {}:", group.demo_tick),
-                group.tags.iter().map(|tag| friendly_tag(tag)).collect::<Vec<_>>().join(", "),
-            )
-        })
-        .collect();
-
-    if !candidate.sequence_tags.is_empty() {
-        groups.push((
-            "WHOLE CANDIDATE:".into(),
-            candidate.sequence_tags.iter().map(|tag| friendly_tag(tag)).collect::<Vec<_>>().join(", "),
-        ));
-    }
-
-    // Older exports do not contain per-tick associations. Keep them readable
-    // as one neutral group instead of inventing associations that do not exist.
-    if groups.is_empty() && !candidate.tags.is_empty() {
-        let label = if candidate.point_of_kill_ticks.len() == 1 {
-            format!("TICK {}:", candidate.point_of_kill_ticks[0])
-        } else {
-            "LEGACY CANDIDATE:".into()
-        };
-        groups.push((label, candidate.tags.iter().map(|tag| friendly_tag(tag)).collect::<Vec<_>>().join(", ")));
-    }
-
-    let group_count = groups.len();
-    groups
-        .into_iter()
-        .enumerate()
-        .map(|(index, (label, tags))| CandidateTagGroup {
-            // A conservative pixel estimate preserves the one-line horizontal
-            // scrolling behaviour used by the rest of the candidate table.
-            width: ((label.chars().count() + tags.chars().count()) * 7 + 16).min(i32::MAX as usize) as i32,
-            label: label.into(),
-            tags: tags.into(),
-            highlighted: index % 2 == 0,
-            has_separator: index + 1 < group_count,
-        })
-        .collect()
+    118.max(longest)
 }
 
 fn selectable_options(
@@ -860,7 +828,7 @@ fn sync_candidate_filter_controls(ui: &AppWindow, state: &State) {
         &filters.server_type_search,
     ))));
     ui.set_map_filter_summary(filter_summary(&filters.maps, "maps").into());
-    ui.set_class_filter_summary(filter_summary(&filters.classes, "classes").into());
+    ui.set_class_filter_summary(class_summary(&filters.classes).into());
     ui.set_server_type_filter_summary(filter_summary(&filters.server_types, "server types").into());
     ui.set_tag_filter(filters.tag_query.clone().into());
     ui.set_map_filter_search(filters.map_search.clone().into());
@@ -894,6 +862,7 @@ fn sync_candidate_filter_controls(ui: &AppWindow, state: &State) {
 struct State {
     demos: Vec<PathBuf>,
     export_root: Option<PathBuf>,
+    recording_reconciliation_revision: u64,
     candidates: Vec<Candidate>,
     recorded: Vec<bool>,
     visible: Vec<usize>,
@@ -965,6 +934,7 @@ fn capture_ui_snapshots(directory: PathBuf) -> Result<()> {
     use slint::ComponentHandle;
     fs::create_dir_all(&directory)?;
     let ui = AppWindow::new()?;
+    candidate_preview::bind_window(&ui);
     ui.set_imported_demo_count(12);
     ui.set_imported_demos(ModelRc::new(VecModel::from((1..=12).map(|n| SharedString::from(format!("cp_process_match_{n:02}.dem"))).collect::<Vec<_>>())));
     ui.set_export_directory("D:/TF2/Parsed/Demo Toolkit Exports".into());
@@ -985,23 +955,84 @@ fn capture_ui_snapshots(directory: PathBuf) -> Result<()> {
         }
     }
     for dialog in 1..=3 { cases.push((800., 480., 200 + dialog, false)); }
+    let preview_fixture = std::env::var_os("TF2_PREVIEW_FIXTURE");
+    let clicked_row = Rc::new(std::cell::Cell::new(-1));
+    let clicked = clicked_row.clone();
+    ui.on_preview_row(move |row| clicked.set(row));
+    if let Some(file) = &preview_fixture {
+        let candidates = load_candidates(Path::new(file))?;
+        anyhow::ensure!(!candidates.is_empty(), "empty preview fixture");
+        let mut selected = vec![false; candidates.len()];
+        selected[0] = true;
+        let (_, rows) = build_candidate_rows(&candidates, &[], &selected, &CandidateUiFilters::default(), 0);
+        ui.set_candidate_tags_width(candidate_tags_width(&rows));
+        ui.set_candidate_rows(ModelRc::new(VecModel::from(rows)));
+        ui.set_preview_timeline(candidate_preview::timeline(&candidates[0]));
+        if let Some(root) = std::env::var_os("TF2_MOTION_FIXTURE") {
+            motion::fixture(&ui, Path::new(&root), &candidates[0])?;
+        }
+        ui.set_lead_seconds(5);
+        ui.set_candidate_summary(format!("{} ranked candidates", candidates.len()).into());
+        cases = vec![(1480.,860.,6,false),(900.,530.,6,false),(800.,480.,6,false),
+            (1480.,860.,23,false),(1480.,860.,135,false),(900.,530.,135,false)];
+        if ui.get_motion().count > 0 {
+            cases.extend([(900.,530.,304,false),(800.,480.,304,false),(1480.,860.,304,false)]);
+        }
+        if ui.get_preview_timeline().cues.row_count() > 0 {
+            cases.extend([(900.,530.,301,false),(900.,530.,302,false),(900.,530.,303,false)]);
+            if ui.get_preview_timeline().cues.row_count() >= 2 {
+                cases.extend([(900.,530.,305,false),(900.,530.,306,false),(900.,530.,307,false),
+                    (800.,480.,307,false),(1280.,720.,307,false),(1480.,860.,307,false),(1920.,1080.,307,false),
+                    (1340.,820.,307,false),(900.,530.,308,false),(800.,480.,308,false)]);
+            }
+        }
+    }
+    if std::env::var_os("TF2_BATCH_SETTINGS_FIXTURE").is_some() {
+        cases = vec![(1280.,720.,4,false),(800.,480.,4,false),(900.,530.,4,false),(1480.,860.,6,false)];
+        let settings = AppSettings {
+            recording_output_directory: PathBuf::from("J:/"),
+            batch_group_victims: true, batch_short_names: true, batch_launch_options: "-nojoy".into(),
+            ..Default::default()
+        };
+        sync_batch_options(&ui, &settings);
+        ui.set_recording_directory("J:/".into());
+        ui.set_batch_stoppable(true);
+    }
+    let progress_fixture = std::env::var_os("TF2_PROGRESS_FIXTURE").is_some();
+    if progress_fixture {
+        cases = vec![(800.,480.,2,false),(1440.,850.,2,false),(900.,530.,2,false)];
+    }
     let failure = Rc::new(RefCell::new(None::<String>));
     let capture_failure = failure.clone();
     let weak = ui.as_weak();
     let timer = slint::Timer::default();
     let mut frame = 0usize;
-    timer.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || {
+    timer.start(slint::TimerMode::Repeated, Duration::from_millis(if preview_fixture.is_some() { 950 } else { 250 }), move || {
         let Some(ui) = weak.upgrade() else { return };
         if frame / 2 >= cases.len() { let _ = slint::quit_event_loop(); return; }
         let (width, height, step, popup) = cases[frame / 2];
         if frame % 2 == 0 {
             eprintln!("Rendering case {}: {}x{} step {} popup {}", frame / 2, width, height, step, popup);
-            ui.window().set_size(slint::LogicalSize::new(width, height));
+            // The snapshot backend can override the system DPI. Request the
+            // physical pixel size that preserves the logical test coordinates.
+            let size = slint::LogicalSize::new(width, height).to_physical(ui.window().scale_factor());
+            ui.window().set_size(size);
             ui.set_frame_debug(format!("WINDOW {} x {}", width as u32, height as u32).into());
             ui.set_imported_demo_count(if step == 18 { 0 } else { 12 });
             ui.set_item_schema_available(step == 19);
             ui.set_item_schema(if step == 19 { "D:/TF2/tf/scripts/items/items_game.txt" } else { "" }.into());
-            ui.set_selected_page(if step == 20 || step == 25 { 3 } else if (21..=24).contains(&step) { 1 } else if step == 19 { 0 } else if step == 16 { 5 } else if step == 17 { 4 } else if step == 18 { 0 } else if step == 6 { 1 } else if step >= 4 { 2 } else { 0 });
+            ui.set_graphs_open(step == 304);
+            ui.set_candidate_filters_open(step == 308);
+            if step == 308 {
+                ui.set_class_filter_summary(class_summary(&["Demoman","Engineer","Soldier","Sniper","Heavy","Medic"].map(String::from).into()).into());
+                ui.set_selected_demoman(true);
+                ui.set_selected_engineer(true);
+                ui.set_selected_soldier(true);
+                ui.set_selected_sniper(true);
+                ui.set_selected_heavy(true);
+                ui.set_selected_medic(true);
+            }
+            ui.set_selected_page(if (301..=308).contains(&step) { 1 } else if step == 20 || step == 25 { 3 } else if (21..=24).contains(&step) { 1 } else if step == 19 { 0 } else if step == 16 { 5 } else if step == 17 { 4 } else if step == 18 { 0 } else if step == 6 { 1 } else if step >= 4 { 2 } else { 0 });
             ui.set_has_export(step >= 4);
             ui.set_recording_settings_section(match step { 5 => 4, 7 => 1, 8 | 12..=15 => 2, 9 => 3, _ => 0 });
             ui.set_recording_format(match step { 12 => "JPG Image Sequence", 13 => "MOV - DNxHR", 14 => "AVI - Raw", _ => "MP4 - Standard" }.into());
@@ -1012,16 +1043,16 @@ fn capture_ui_snapshots(directory: PathBuf) -> Result<()> {
             ui.set_guide_dialog(if step == 25 { 1 } else { 0 });
             ui.set_show_tooltips(step != 24);
             ui.set_recording_ready(true);
-            ui.set_selected_count(if (21..=24).contains(&step) { 1 } else { 0 });
+            ui.set_selected_count(if preview_fixture.is_some() || (21..=24).contains(&step) { 1 } else { 0 });
             let tips = ui.global::<Tf2Tooltips>();
             tips.set_visible((21..=24).contains(&step));
-            tips.set_anchor_x(if width < 1000. { 459. } else { 763.5 });
-            tips.set_anchor_top(if width < 1000. { 73. } else { 240. });
-            tips.set_anchor_bottom(if width < 1000. { 105. } else { 280. });
+            tips.set_anchor_x(if step == 23 { 39. } else if width < 1000. { 459. } else { 763.5 });
+            tips.set_anchor_top(if step == 23 { 322. } else if width < 1000. { 73. } else { 240. });
+            tips.set_anchor_bottom(if step == 23 { 344. } else if width < 1000. { 105. } else { 280. });
             tips.set_title(match step { 22 => "MANUAL CAMERA (MIRV)", 23 => "PREVIEW IN TF2", _ => "RECORD SELECTED" }.into());
             tips.set_body(match step {
                 22 => "Choose custom angles and save camera positions as keyframes to create smooth movement. Useful for following a charge or showing an airshot from another angle.",
-                23 => "Opens the selected demo in TF2 near this highlight, including your lead-in time. Watch the moment before deciding what to record.",
+                23 => "Open this highlight in TF2 with your lead-in time. Your selection stays unchanged.",
                 _ => "Automatically records your selected candidates using your Recording Settings: format, FPS, HUD, graphics and output folder.",
             }.into());
             tips.set_footer(match step { 22 => "Opens TF2 paused. You decide when to record.", 23 => "Previewing does not start recording.", _ => "Change these in Recording Settings." }.into());
@@ -1043,15 +1074,123 @@ fn capture_ui_snapshots(directory: PathBuf) -> Result<()> {
             } else {
                 ui.set_parse_started(false); ui.set_busy(false);
             }
+            if progress_fixture {
+                ui.set_parse_started(true);
+                ui.set_busy(true);
+                ui.set_has_export(false);
+                let analyzing = frame >= 4;
+                update_progress(&weak, ProgressEvent::Phase {
+                    phase: if analyzing { 2 } else { 1 }, completed: if analyzing { 2 } else { 0 },
+                    total: 7, fraction: if analyzing { 0.678 } else { 0.123 },
+                    eta_seconds: Some(if analyzing { 42 } else { 135 }),
+                    active_workers: 5, worker_limit: 5,
+                });
+                let mut lines = (1..=60).map(|i| format!("[{i:03}] Parsing  ·  0/7 demos finished  ·  5 active  ·  about {}s left", 190 - i)).collect::<Vec<_>>();
+                lines.push(format!("[PARSE 005] C:/Example/Team Fortress 2/tf/demos/{}2026-12-05_22-34-54.dem (active 5/5)", "demo_folder_".repeat(12)));
+                lines.push(format!("[{}] {} · 5 workers active · {}", ui.get_parse_percent(), ui.get_parse_phase(), ui.get_parse_time_left()));
+                ui.set_log_text(lines.join("\n").into());
+            }
+            if preview_fixture.is_some() && (step == 23 || (301..=303).contains(&step) || (305..=307).contains(&step)) {
+                let position = if step == 23 {
+                    slint::LogicalPosition::new(39., 333.)
+                } else {
+                    let cues = ui.get_preview_timeline().cues;
+                    let first = cues.row_data(0).unwrap().tick;
+                    let last = cues.row_data(cues.row_count()-1).unwrap().tick;
+                    let bounds = ui.invoke_timeline_bounds(first, last, 5, 3);
+                    let tick = match step {301 | 305 => bounds.start, 302 => first, 307 => last, _ => bounds.end};
+                    let ratio = (tick - bounds.view_start) as f32 / (bounds.view_end - bounds.view_start) as f32;
+                    let (left, right, bottom) = if width <= 1220. || height <= 700. {
+                        (211., 29., 74.)
+                    } else { (296., 34., 88.) };
+                    slint::LogicalPosition::new(left + ratio * (width-left-right), height - bottom + if matches!(step, 302 | 307) { 0. } else { 14. })
+                };
+                tips.set_visible(false);
+                let weak = ui.as_weak();
+                slint::Timer::single_shot(Duration::from_millis(180), move || {
+                    if let Some(ui) = weak.upgrade() {
+                        use slint::platform::{PointerEventButton, WindowEvent};
+                        ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+                        if (305..=307).contains(&step) {
+                            let button = PointerEventButton::Left;
+                            ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+                            ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+                            ui.window().dispatch_event(WindowEvent::PointerExited);
+                        }
+                    }
+                });
+            }
             if (201..=203).contains(&step) { ui.set_selected_page(0); ui.set_guide_dialog(step - 200); }
 
         } else {
             let result = (|| -> Result<()> {
-                ui.global::<Tf2Tooltips>().set_visible((21..=24).contains(&step));
+                if preview_fixture.is_some() && (step == 23 || (301..=303).contains(&step)) {
+                    let tips = ui.global::<Tf2Tooltips>();
+                    let expected = match step { 301 => -1, 302 => -10, 303 => -2, _ => 1000 };
+                    anyhow::ensure!(tips.get_visible() && tips.get_owner() == expected, "tooltip {expected} failed");
+                } else {
+                    ui.global::<Tf2Tooltips>().set_visible((21..=24).contains(&step));
+                }
                 if (101..=100 + guide::MAX_STEP).contains(&step) && !ui.global::<GuideFocus>().get_available() {
                     anyhow::bail!("Guide target {} is missing at {}x{}", step - 100, width, height);
                 }
+                if (305..=307).contains(&step) {
+                    let cues = ui.get_preview_timeline().cues;
+                    let first = cues.row_data(0).unwrap().tick;
+                    let last = cues.row_data(cues.row_count()-1).unwrap().tick;
+                    let bounds = ui.invoke_timeline_bounds(first, last, 5, 3);
+                    let (index, tick) = match step {
+                        305 => (-1, bounds.start), 306 => (-2, bounds.end),
+                        _ => (cues.row_count() as i32 - 1, last)
+                    };
+                    anyhow::ensure!((ui.get_selected_marker(), ui.get_inspected_tick()) == (index,tick),
+                        "wrong marker at {width}x{height}: got {} / {}, wanted {index} / {tick}", ui.get_selected_marker(), ui.get_inspected_tick());
+                    anyhow::ensure!((ui.get_lead_seconds(), ui.get_outro_seconds()) == (5,3), "click changed padding");
+                }
                 let pixels = ui.window().take_snapshot()?;
+                if step == 304 && width == 900. {
+                    use slint::platform::{PointerEventButton, WindowEvent};
+                    let drag = |x, y, end_x| {
+                        let button = PointerEventButton::Left;
+                        let position = slint::LogicalPosition::new(x, y);
+                        ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+                        ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+                        let position = slint::LogicalPosition::new(end_x, y);
+                        ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+                        ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+                    };
+                    let graph = ui.get_motion();
+                    // Start inside the plot below the variable-height tag rows.
+                    drag(112., 285., 348.);
+                    let tick = ui.get_inspected_tick();
+                    let expected = graph.start + ((graph.end - graph.start) as f32 * 0.75).round() as i32;
+                    anyhow::ensure!((tick - expected).abs() <= 2 + (graph.end - graph.start) / 100, "graph drag failed at {tick}, expected near {expected}");
+                    let cues = ui.get_preview_timeline().cues;
+                    let first = cues.row_data(0).unwrap().tick;
+                    let last = cues.row_data(cues.row_count()-1).unwrap().tick;
+                    let bounds = ui.invoke_timeline_bounds(first, last, 5, 3);
+                    let x = 211. + 660. * (first - bounds.view_start) as f32 / (bounds.view_end - bounds.view_start) as f32;
+                    drag(x, 456., x);
+                    anyhow::ensure!(ui.get_inspected_tick() == first, "timeline did not return the graphs to the first cue");
+                    // Both states must be clickable at the same point above the timeline.
+                    let toggle = || drag(66., 361., 66.);
+                    toggle();
+                    anyhow::ensure!(!ui.get_graphs_open(), "collapse did not restore the table");
+                    toggle();
+                    anyhow::ensure!(ui.get_graphs_open(), "expand did not reopen the panel");
+                    ui.window().dispatch_event(WindowEvent::PointerExited);
+                }
+                if preview_fixture.is_some() && step == 23 {
+                    // The fixture replaces the launch handler. Click an unselected row.
+                    use slint::platform::{PointerEventButton, WindowEvent};
+                    let position = slint::LogicalPosition::new(39., 363.);
+                    let button = PointerEventButton::Left;
+                    ui.window().dispatch_event(WindowEvent::PointerMoved {position});
+                    ui.window().dispatch_event(WindowEvent::PointerPressed {position,button});
+                    ui.window().dispatch_event(WindowEvent::PointerReleased {position,button});
+                    anyhow::ensure!(clicked_row.get() == 1, "wrong preview row");
+                    ui.window().dispatch_event(WindowEvent::PointerExited);
+                }
                 if (101..=100 + guide::MAX_STEP).contains(&step) {
                     let focus = ui.global::<GuideFocus>();
                     let (x,y,w,h) = (focus.get_card_left(),focus.get_card_top(),focus.get_card_width(),focus.get_card_height());
@@ -1089,6 +1228,19 @@ fn main() -> Result<()> {
                 .context("usage: tf2-demo-toolkit --director <director_session.json>")?;
             return tf2_mirv_director::run(PathBuf::from(session));
         }
+        if command == "--plan-batch" {
+            return output_plan::run(std::env::args_os().skip(2));
+        }
+        if command == "--plan-keyframes" {
+            return keyframe_plan::run(std::env::args_os().skip(2));
+        }
+        if command == "--review-export" {
+            let mut args = std::env::args_os().skip(2);
+            let export = PathBuf::from(args.next().context("missing export folder")?);
+            let output = PathBuf::from(args.next().context("missing new report path")?);
+            anyhow::ensure!(args.next().is_none(), "usage: tf2-demo-toolkit --review-export <folder> <new.json>");
+            return analyzer::review_export(&export, &output);
+        }
         if command == "--analyze-export" {
             let mut args = std::env::args_os().skip(2);
             let export = PathBuf::from(args.next().context("missing export path")?);
@@ -1112,6 +1264,7 @@ fn main() -> Result<()> {
     }
     let recovered_recording_profile = recover_interrupted_profile()?;
     let ui = AppWindow::new()?;
+    candidate_preview::bind_window(&ui);
     slint::set_xdg_app_id("com.dc1818.tf2-demo-toolkit")?;
     let settings = AppSettings::load();
     // Ensure first-run defaults and any normalized legacy values exist on
@@ -1132,6 +1285,7 @@ fn main() -> Result<()> {
             .into(),
     );
     ui.set_manual_hlae_launch_options(settings.manual_hlae_launch_options.clone().into());
+    sync_batch_options(&ui, &settings);
     update_manual_launch_options_validation(&ui);
     ui.set_lead_seconds(settings.lead_seconds.min(60) as i32);
     ui.set_outro_seconds(settings.outro_seconds.min(60) as i32);
@@ -1201,6 +1355,7 @@ fn main() -> Result<()> {
     let state = Arc::new(Mutex::new(State {
         demos: Vec::new(),
         export_root: None,
+        recording_reconciliation_revision: 0,
         candidates: Vec::new(),
         recorded: Vec::new(),
         visible: Vec::new(),
@@ -1215,6 +1370,7 @@ fn main() -> Result<()> {
     }));
     bind_file_callbacks(&ui, &state);
     bind_batch_callbacks(&ui, &state);
+    motion::bind(&ui, state.clone());
     bind_candidate_callbacks(&ui, &state);
     bind_settings_callbacks(&ui, &state);
     bind_demo_file_drop(&ui, &state);
@@ -1774,6 +1930,10 @@ fn apply_demo_selection(ui: &AppWindow, state: &Arc<Mutex<State>>, mut files: Ve
 fn set_imported_demos(ui: &AppWindow, demos: &[PathBuf]) {
     ui.set_parse_step(0);
     ui.set_parse_started(false);
+    populate_demo_list(ui, demos);
+}
+
+fn populate_demo_list(ui: &AppWindow, demos: &[PathBuf]) {
     let names = demos
         .iter()
         .map(|path| {
@@ -1785,6 +1945,14 @@ fn set_imported_demos(ui: &AppWindow, demos: &[PathBuf]) {
         .collect::<Vec<SharedString>>();
     ui.set_imported_demo_count(demos.len().min(i32::MAX as usize) as i32);
     ui.set_imported_demos(ModelRc::new(VecModel::from(names)));
+}
+
+// Preserve the completed log, export preference and result actions.
+fn finish_parse_inputs(ui: &AppWindow) {
+    populate_demo_list(ui, &[]);
+    ui.set_parse_options_ready(false);
+    ui.set_parse_time_left("Complete".into());
+    ui.set_busy(false);
 }
 
 fn bind_batch_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
@@ -1848,12 +2016,14 @@ fn bind_batch_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
         ui.set_busy(true);
         ui.set_has_export(false);
         ui.set_selected_count(0);
+        ui.set_preview_timeline(PreviewTimeline::default());
         ui.set_all_visible_selected(false);
         ui.set_selected_page(0);
         ui.set_progress_value(0.0);
+        ui.set_parse_phase("Preparing demos".into());
+        ui.set_parse_percent("Starting…".into());
         ui.set_parse_time_left("Estimating time remaining...".into());
         ui.set_log_text("".into());
-        ui.set_log_lines(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
         ui.set_status_text("Preparing Rust resource plan...".into());
         let weak_for_thread = weak.clone();
         let state_for_thread = state_for_start.clone();
@@ -1865,7 +2035,7 @@ fn bind_batch_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
             });
             let failure_sink = sink.clone();
             let result = panic::catch_unwind(AssertUnwindSafe(|| {
-                batch::run_batch(demos, output, schema, performance_profile, high_velocity, controller, sink)
+                batch::run_batch(demos, output, schema, performance_profile, high_velocity, controller.clone(), sink)
             }));
             let result = match result {
                 Ok(result) => result,
@@ -1888,20 +2058,31 @@ fn bind_batch_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
                 match load_candidates(&root.join("frag_candidates.ndjson")) {
                     Ok(candidates) => {
                         let selected = vec![false; candidates.len()];
-                        let mut state = state_for_thread.lock();
-                        let recorded = candidates.iter().map(|candidate| state.recording_index.is_recorded_indexed(candidate)).collect::<Vec<_>>();
-                        let filters = CandidateUiFilters::default();
-                        state.export_root = Some(root.clone());
-                        state.selected = selected;
-                        state.recorded = recorded;
-                        state.visible.clear();
-                        state.candidates = candidates;
-                        state.candidate_filters = filters;
-                        drop(state);
+                        let recorded = {
+                            let current = state_for_thread.lock();
+                            candidates.iter().map(|c| current.recording_index.is_recorded_indexed(c)).collect::<Vec<_>>()
+                        };
                         let state = state_for_thread.clone();
                         let weak = weak_for_thread.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = weak.upgrade() {
+                                // Serialize the last cancel check and publication with UI input.
+                                if controller.is_cancelled() {
+                                    update_progress(&weak, ProgressEvent::Cancelled);
+                                    return;
+                                }
+                                {
+                                    let mut current = state.lock();
+                                    current.export_root = Some(root.clone());
+                                    current.recording_reconciliation_revision += 1;
+                                    current.selected = selected;
+                                    current.recorded = recorded;
+                                    current.visible.clear();
+                                    current.candidates = candidates;
+                                    current.candidate_filters = CandidateUiFilters::default();
+                                    current.demos.clear();
+                                }
+                                finish_parse_inputs(&ui);
                                 // CandidateRow contains a nested Slint model for
                                 // the styled tag groups, so rows must be created
                                 // on the UI thread rather than moved through the
@@ -1914,6 +2095,7 @@ fn bind_batch_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
                                 ui.set_has_export(true);
                                 ui.set_selected_page(1);
                                 guide_ui::results_loaded(&ui, &state);
+                                reconcile_recorded_outputs(ui.as_weak(), state.clone(), root);
                             }
                         });
                     }
@@ -1921,6 +2103,8 @@ fn bind_batch_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
                         let weak = weak_for_thread.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = weak.upgrade() {
+                                ui.set_busy(false);
+                                ui.set_parse_time_left("Could not load results".into());
                                 ui.set_status_text(format!("Analysis completed but candidates could not be loaded: {error}").into());
                             }
                         });
@@ -1979,6 +2163,7 @@ fn bind_batch_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
                         {
                             let mut state = state_for_thread.lock();
                             state.export_root = Some(root.clone());
+                            state.recording_reconciliation_revision += 1;
                             state.selected = selected;
                             state.recorded = recorded;
                             state.visible.clear();
@@ -2110,7 +2295,7 @@ fn bind_candidate_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
     });
     let weak = ui.as_weak();
     let state_for_drag = state.clone();
-    ui.on_drag_select_candidates(move |start_index, delta_pixels, selecting, additive| {
+    ui.on_drag_select_candidates(move |start_index, target_index, selecting, additive| {
         let Some(ui) = weak.upgrade() else { return };
         let mut state = state_for_drag.lock();
         if state.visible.is_empty() {
@@ -2118,7 +2303,7 @@ fn bind_candidate_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
         }
         let last = state.visible.len().saturating_sub(1) as i32;
         let start = start_index.clamp(0, last);
-        let target = (start + (delta_pixels / 30.0).round() as i32).clamp(0, last);
+        let target = target_index.clamp(0, last);
         let first_row = start.min(target) as usize;
         let last_row = start.max(target) as usize;
         if !additive {
@@ -2202,19 +2387,18 @@ fn bind_candidate_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
     });
     let weak = ui.as_weak();
     let state_for_preview = state.clone();
-    ui.on_preview_selected(move || {
+    ui.on_preview_row(move |row| {
         let Some(ui) = weak.upgrade() else { return };
         let (candidate, mut settings) = {
             let state = state_for_preview.lock();
-            let selected = selected_candidates(&state)
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>();
-            if selected.len() != 1 {
-                ui.set_status_text("Select exactly one candidate to preview".into());
+            if state.recording_active || state.recovery_active || ui.get_busy() {
+                ui.set_status_text("Wait for the current task to finish before previewing".into());
                 return;
             }
-            let candidate = selected[0].clone();
+            let Some(candidate) = candidate_preview::resolve(&state.candidates, &state.visible, row).cloned() else {
+                ui.set_status_text("This candidate is no longer visible".into());
+                return;
+            };
             (candidate, state.settings.clone())
         };
 
@@ -2398,6 +2582,18 @@ fn bind_candidate_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
 
     let weak = ui.as_weak();
     let state_for_record = state.clone();
+    let stop_window = ui.as_weak();
+    ui.on_stop_after_clip(move || {
+        let Some(ui) = stop_window.upgrade() else { return };
+        if !ui.get_batch_stoppable() { return; }
+        match recording::request_batch_stop() {
+            Ok(_) => {
+                ui.set_stop_pending(true);
+                ui.set_status_text("Stop requested. Waiting for the current clip to finish.".into());
+            }
+            Err(error) => ui.set_status_text(format!("Stop request failed: {error}").into()),
+        }
+    });
     ui.on_record_selected(move || {
         let Some(ui) = weak.upgrade() else { return };
         let recording_or_recovery_active = {
@@ -2408,11 +2604,22 @@ fn bind_candidate_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
             ui.set_status_text("Wait for the active recording or output-recovery process to finish before starting another batch".into());
             return;
         }
-        let (mut selected, mut settings, recorded_count) = {
-            let state = state_for_record.lock();
-            let recorded_count = state.selected.iter().zip(&state.recorded).filter(|(selected, recorded)| **selected && **recorded).count();
-            (selected_candidates(&state).into_iter().cloned().collect::<Vec<_>>(), state.settings.clone(), recorded_count)
+        let (selection, mut settings) = {
+            let mut state = state_for_record.lock();
+            let selection = state.recording_index.selection_snapshot(&state.candidates, &state.selected);
+            state.recorded = selection.recorded.clone();
+            (selection, state.settings.clone())
         };
+        let recorded_count = selection.recorded_count();
+        let mut selected = selection.candidates(false);
+        // The visible REC flags and the prompt must use the same refreshed snapshot.
+        refresh_candidates(&ui, &state_for_record, &ui.get_filter_text(), ui.get_minimum_score());
+        if let Err(error) = output_plan::options(ui.get_batch_launch_options().as_str()) {
+            ui.set_status_text(format!("Invalid batch options: {error}").into());
+            ui.set_selected_page(2);
+            ui.set_recording_settings_section(0);
+            return;
+        }
         let mut replace_existing = false;
         sync_settings_from_ui(&ui, &mut settings);
         if !settings.tf2_executable.is_file() {
@@ -2444,15 +2651,30 @@ fn bind_candidate_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
                 .set_description(format!("{recorded_count} selected candidate(s) already have a matching recording.\n\nYes: record them again and replace the old output after each replacement finishes successfully\nNo: skip the previously recorded candidates and record only new selections\nCancel: do not start\n\nThe loaded candidates and their selections remain available after every batch."))
                 .set_buttons(rfd::MessageButtons::YesNoCancel)
                 .show();
+            let (selection_changed, table_changed) = {
+                let mut state = state_for_record.lock();
+                state.recording_index = RecordingIndex::load();
+                let current = state
+                    .recording_index
+                    .selection_snapshot(&state.candidates, &state.selected);
+                let selection_changed = !selection.same_selected_recordings(&current);
+                let table_changed = state.recorded != current.recorded;
+                state.recorded = current.recorded;
+                (selection_changed, table_changed)
+            };
+            if table_changed {
+                refresh_candidates(&ui, &state_for_record, &ui.get_filter_text(), ui.get_minimum_score());
+            }
+            if selection_changed {
+                ui.set_status_text("Recording cancelled".into());
+                return;
+            }
             match choice {
                 rfd::MessageDialogResult::Yes => {
                     replace_existing = true;
                 }
                 rfd::MessageDialogResult::No => {
-                    let state = state_for_record.lock();
-                    selected = state.candidates.iter().zip(&state.selected).zip(&state.recorded)
-                        .filter_map(|((candidate, selected), recorded)| (*selected && !*recorded).then(|| candidate.clone()))
-                        .collect();
+                    selected = selection.candidates(true);
                 }
                 _ => {
                     ui.set_status_text("Recording cancelled".into());
@@ -2526,6 +2748,8 @@ fn bind_candidate_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
                         ui.set_status_text(format!("Recorded {candidate_id}: {}", output_path.display()).into());
                     }
                     RecordingProgress::Finished { completed, failed, session } => {
+                        ui.set_batch_stoppable(false);
+                        ui.set_stop_pending(false);
                         {
                             let mut current = state.lock();
                             current.recording_active = false;
@@ -2562,6 +2786,7 @@ fn bind_candidate_callbacks(ui: &AppWindow, state: &Arc<Mutex<State>>) {
         });
         match launch_hlae_batch(&selected, &settings, replace_existing, Some(progress)) {
             Ok(path) => {
+                ui.set_batch_stoppable(true);
                 state_for_record.lock().last_recording_session = Some(path.clone());
                 ui.set_status_text(format!("Offline HLAE recording launched: {}", path.display()).into());
             }
@@ -2694,11 +2919,11 @@ fn update_progress(weak: &Weak<AppWindow>, event: ProgressEvent) {
         ProgressEvent::Log(line) => {
             let mut text = ui.get_log_text().to_string();
             if text.len() > 200_000 {
-                text.drain(..100_000);
+                let boundary = text.as_bytes()[100_000..].iter().position(|b| *b == b'\n').map_or(text.len(), |offset| offset + 100_001);
+                text.drain(..boundary);
             }
+            if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
             text.push_str(&line);
-            text.push('\n');
-            ui.set_log_lines(ModelRc::new(VecModel::from(text.lines().map(SharedString::from).collect::<Vec<_>>())));
             ui.set_log_text(text.into());
         }
         ProgressEvent::Phase {
@@ -2710,20 +2935,24 @@ fn update_progress(weak: &Weak<AppWindow>, event: ProgressEvent) {
             active_workers,
             worker_limit,
         } => {
-            ui.set_progress_value(ui.get_progress_value().max(fraction.min(0.99)));
+            let value = ui.get_progress_value().max(fraction.min(0.99));
+            ui.set_progress_value(value);
+            ui.set_parse_phase(if phase == 1 { "Parsing demos" } else { "Analyzing demos" }.into());
+            ui.set_parse_percent(batch::progress::percent(value).into());
             let eta = eta_seconds
                 .map(format_duration)
                 .unwrap_or_else(|| "estimating…".into());
             ui.set_parse_time_left(if phase == 2 && completed >= total { "Finalizing results...".into() } else { format!("Estimated time left: {eta}").into() });
-            ui.set_status_text(format!("Phase {phase} of 2: {completed}/{total} | active workers {active_workers}/{worker_limit} | ETA {eta}").into());
+            ui.set_status_text(format!("Phase {phase} of 2  ·  {completed}/{total} demos finished  ·  {active_workers}/{worker_limit} workers active").into());
         }
         ProgressEvent::Complete {
             export_root,
             candidates,
         } => {
-            ui.set_busy(false);
+            // Keep inputs locked until the result loader finishes.
             ui.set_progress_value(1.0);
-            ui.set_parse_time_left("Complete".into());
+            ui.set_parse_percent("100%".into());
+            ui.set_parse_time_left("Loading results...".into());
             ui.set_status_text(
                 format!(
                     "Complete: {candidates} candidates — {}",
@@ -2734,11 +2963,13 @@ fn update_progress(weak: &Weak<AppWindow>, event: ProgressEvent) {
         }
         ProgressEvent::Failed(error) => {
             ui.set_busy(false);
-            ui.set_parse_time_left("Stopped — analysis failed".into());
+            ui.set_parse_percent("".into());
+            ui.set_parse_time_left("Failed".into());
             ui.set_status_text(format!("Failed: {error}").into());
         }
         ProgressEvent::Cancelled => {
             ui.set_busy(false);
+            ui.set_parse_percent("".into());
             ui.set_parse_time_left("Cancelled".into());
             ui.set_status_text("Cancelled; completed exports were retained".into());
         }
@@ -2807,8 +3038,8 @@ fn build_candidate_rows(
             continue;
         }
         visible.push(index);
-        let tag_groups = candidate_tag_groups(candidate);
-        let tag_width = tag_groups.iter().map(|group| group.width + if group.has_separator { 18 } else { 0 }).sum();
+        let primary = friendly_tag(&candidate.inferred_primary_tag());
+        let tag_width = (primary.chars().count() * 6 + 12) as i32;
         rows.push(CandidateRow {
             rank: (index + 1) as i32,
             score: format!("{:.1}", candidate.overall_score).into(),
@@ -2832,9 +3063,8 @@ fn build_candidate_rows(
                 .collect::<Vec<_>>()
                 .join(", ")
                 .into(),
-            tags: candidate_tag_text(candidate, false, false).into(),
+            tags: primary.into(),
             tag_width,
-            tag_groups: ModelRc::new(VecModel::from(tag_groups)),
             selected: selected.get(index).copied().unwrap_or(false),
         });
     }
@@ -2863,41 +3093,64 @@ fn load_candidates(path: &Path) -> Result<Vec<Candidate>> {
         .collect()
 }
 
+struct RecordingReconciliationContext {
+    export_root: PathBuf,
+    output_root: PathBuf,
+    revision: u64,
+}
+
+impl RecordingReconciliationContext {
+    fn commit(&self, state: &mut State, discoveries: RecordingReconciliation) -> Option<usize> {
+        if state.export_root.as_ref() != Some(&self.export_root)
+            || state.settings.recording_output_directory != self.output_root
+            || state.recording_reconciliation_revision != self.revision
+        {
+            return None;
+        }
+        Some(state.recording_index.commit_reconciliation(discoveries))
+    }
+}
+
 fn reconcile_recorded_outputs(
     weak: Weak<AppWindow>,
     state: Arc<Mutex<State>>,
     export_root: PathBuf,
 ) -> bool {
-    let (candidates, output_root) = {
+    let (candidates, index, context) = {
         let state = state.lock();
+        if state.export_root.as_ref() != Some(&export_root) {
+            return false;
+        }
         (
             state.candidates.clone(),
-            state.settings.recording_output_directory.clone(),
+            state.recording_index.clone(),
+            RecordingReconciliationContext {
+                export_root,
+                output_root: state.settings.recording_output_directory.clone(),
+                revision: state.recording_reconciliation_revision,
+            },
         )
     };
-    if candidates.is_empty() || !output_root.is_dir() {
+    if candidates.is_empty() || !context.output_root.is_dir() {
         return false;
     }
     thread::spawn(move || {
-        let mut reconciled_index = { state.lock().recording_index.clone() };
-        let added = reconciled_index.reconcile_output_root(&candidates, &output_root);
+        let discoveries = index.scan_output_root(&candidates, &context.output_root);
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
-            {
+            let added = {
                 let mut current = state.lock();
-                if current.export_root.as_ref() != Some(&export_root) {
+                let Some(added) = context.commit(&mut current, discoveries) else {
                     return;
-                }
-                current
-                    .recording_index
-                    .merge_missing_entries(&reconciled_index);
+                };
                 let index = current.recording_index.clone();
                 current.recorded = current
                     .candidates
                     .iter()
                     .map(|candidate| index.is_recorded_indexed(candidate))
                     .collect();
-            }
+                added
+            };
             let filter = ui.get_filter_text().to_string();
             let minimum_score = ui.get_minimum_score();
             refresh_candidates(&ui, &state, &filter, minimum_score);
@@ -2930,6 +3183,12 @@ fn sync_settings_from_ui(ui: &AppWindow, settings: &mut AppSettings) {
     settings.ffmpeg_executable = PathBuf::from(ui.get_ffmpeg_path().to_string());
     settings.recording_output_directory = PathBuf::from(ui.get_recording_directory().to_string());
     settings.manual_hlae_launch_options = ui.get_manual_hlae_launch_options().to_string();
+    let options = ui.get_batch_launch_options();
+    if output_plan::options(options.as_str()).is_ok() {
+        settings.batch_launch_options = options.to_string();
+    }
+    settings.batch_group_victims = ui.get_batch_grouping() == "Unique victims";
+    settings.batch_short_names = ui.get_batch_naming() == "Short names + recording ID";
     settings.lead_seconds = ui.get_lead_seconds().clamp(0, 60) as u32;
     settings.outro_seconds = ui.get_outro_seconds().clamp(0, 60) as u32;
     settings.capture_fps = ui.get_capture_fps().parse().unwrap_or(120);
@@ -3003,6 +3262,7 @@ fn apply_normalized_recording_settings(ui: &AppWindow, settings: &AppSettings) {
     ui.set_hud(settings.hud.clone().into());
     ui.set_viewmodels(settings.viewmodels.clone().into());
     ui.set_manual_hlae_launch_options(settings.manual_hlae_launch_options.clone().into());
+    sync_batch_options(ui, settings);
     update_manual_launch_options_validation(ui);
     ui.set_mirv_advance_time(settings.mirv_shortcuts.advance_time.clone().into());
     ui.set_mirv_toggle_hud(settings.mirv_shortcuts.toggle_hud.clone().into());
@@ -3032,6 +3292,13 @@ fn apply_normalized_recording_settings(ui: &AppWindow, settings: &AppSettings) {
     ui.set_recording_settings_syncing(false);
 }
 
+fn sync_batch_options(ui: &AppWindow, settings: &AppSettings) {
+    ui.set_batch_launch_options(settings.batch_launch_options.clone().into());
+    ui.set_batch_grouping(if settings.batch_group_victims { "Unique victims" } else { "Primary tag" }.into());
+    ui.set_batch_naming(if settings.batch_short_names { "Short names + recording ID" } else { "Current names" }.into());
+    ui.set_batch_example(format!("Example    {}", recording::batch_example(settings)).into());
+}
+
 fn update_manual_launch_options_validation(ui: &AppWindow) -> bool {
     let value = ui.get_manual_hlae_launch_options().to_string();
     match recording::validate_manual_launch_options(&value) {
@@ -3052,6 +3319,11 @@ fn update_manual_launch_options_validation(ui: &AppWindow) -> bool {
 }
 
 fn persist_recording_settings(ui: &AppWindow, state: &Arc<Mutex<State>>, report_manual_save: bool) {
+    if let Err(error) = output_plan::options(ui.get_batch_launch_options().as_str()) {
+        ui.set_batch_example(format!("Invalid batch options    {error}").into());
+        ui.set_recording_save_status("INVALID BATCH OPTIONS".into());
+        return;
+    }
     if !update_manual_launch_options_validation(ui) {
         ui.set_recording_save_status("OPTIONS INVALID".into());
         return;
@@ -3061,7 +3333,11 @@ fn persist_recording_settings(ui: &AppWindow, state: &Arc<Mutex<State>>, report_
         state.settings.output_directory = PathBuf::from(ui.get_export_directory().to_string());
         state.settings.group_parse_exports = ui.get_group_parse_exports();
         state.settings.item_schema = PathBuf::from(ui.get_item_schema().to_string());
+        let previous_recording_directory = state.settings.recording_output_directory.clone();
         sync_settings_from_ui(ui, &mut state.settings);
+        if state.settings.recording_output_directory != previous_recording_directory {
+            state.recording_reconciliation_revision += 1;
+        }
         (state.settings.save(), state.settings.clone())
     };
 
@@ -3151,16 +3427,23 @@ fn update_output_description(ui: &AppWindow) {
 }
 
 fn update_recording_estimate(ui: &AppWindow, state: &Arc<Mutex<State>>) {
-    let (candidates, mut settings) = {
+    let (candidates, mut settings, index) = {
         let state = state.lock();
+        let current = if ui.get_selected_count() == 1 {
+            state.visible.iter().find(|&&i| state.selected.get(i) == Some(&true))
+                .copied()
+        } else { None };
+        ui.set_preview_timeline(current.and_then(|i| state.candidates.get(i)).map(candidate_preview::timeline).unwrap_or_default());
         (
             selected_candidates(&state)
                 .into_iter()
                 .cloned()
                 .collect::<Vec<_>>(),
             state.settings.clone(),
+            current.map_or(-1, |i| i as i32),
         )
     };
+    ui.invoke_load_motion(index);
     if candidates.is_empty() {
         ui.set_recording_estimate("Recording pre-flight: select one or more candidates.".into());
         return;
@@ -3284,6 +3567,90 @@ mod detail_tests {
     use serde_json::json;
 
     #[test]
+    fn compact_class_summary_preserves_every_selected_name() {
+        let mut classes = BTreeSet::new();
+        assert_eq!(class_summary(&classes), "All classes");
+        classes.insert("Demoman".to_string());
+        assert_eq!(class_summary(&classes), "Demoman");
+        classes.extend(["Scout","Soldier","Pyro","Heavy","Engineer","Medic","Sniper","Spy"].map(String::from));
+        assert_eq!(class_summary(&classes), "Demoman, Engineer, Heavy, Medic, Pyro, Scout, Sniper, Soldier, Spy");
+    }
+
+    #[test]
+    fn obsolete_reconciliation_context_cannot_write_discovered_recordings() {
+        let root = std::env::temp_dir().join(format!(
+            "obsolete-recording-context-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let export = root.join("export");
+        let media = root.join("media");
+        let videos = media.join("Videos/Other");
+        fs::create_dir_all(&videos).unwrap();
+        fs::write(videos.join("001_fixture_t100-200.mp4"), b"clip fixture").unwrap();
+        let demo = root.join("demo.dem");
+        fs::write(&demo, b"demo fixture").unwrap();
+        let candidate = Candidate {
+            source_demo: demo.to_string_lossy().into_owned(),
+            candidate_id: "fixture".into(),
+            clip_start_tick: 100,
+            clip_end_tick: 200,
+            ..Candidate::default()
+        };
+        let index_path = root.join("index.ndjson");
+        let mut state = State {
+            demos: Vec::new(),
+            export_root: Some(export.clone()),
+            recording_reconciliation_revision: 1,
+            candidates: vec![candidate],
+            recorded: vec![false],
+            visible: vec![0],
+            selected: vec![false],
+            candidate_filters: CandidateUiFilters::default(),
+            settings: AppSettings {
+                recording_output_directory: media.clone(),
+                ..AppSettings::default()
+            },
+            controller: None,
+            recording_index: RecordingIndex::load_from_path(&index_path, 100_000, 100),
+            last_recording_session: None,
+            recording_active: false,
+            recovery_active: false,
+        };
+        let context = RecordingReconciliationContext {
+            export_root: export.clone(),
+            output_root: media.clone(),
+            revision: 1,
+        };
+        let changes = state.recording_index.scan_output_root(&state.candidates, &media);
+        state.export_root = Some(root.join("another export"));
+        assert_eq!(context.commit(&mut state, changes), None);
+        state.export_root = Some(export);
+
+        let changes = state.recording_index.scan_output_root(&state.candidates, &media);
+        state.settings.recording_output_directory = root.join("another media folder");
+        assert_eq!(context.commit(&mut state, changes), None);
+        state.settings.recording_output_directory = media.clone();
+
+        let changes = state.recording_index.scan_output_root(&state.candidates, &media);
+        state.recording_reconciliation_revision += 1;
+        assert_eq!(context.commit(&mut state, changes), None);
+        assert!(!index_path.exists());
+
+        let changes = state.recording_index.scan_output_root(&state.candidates, &media);
+        let context = RecordingReconciliationContext {
+            revision: state.recording_reconciliation_revision,
+            ..context
+        };
+        assert_eq!(context.commit(&mut state, changes), Some(1));
+        assert!(index_path.is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn demo_picker_prefers_remembered_directory_then_existing_default() {
         let root = std::env::temp_dir().join(format!("demo-picker-{}", std::process::id()));
         let saved = root.join("saved");
@@ -3378,6 +3745,8 @@ mod detail_tests {
         assert!(details.has_kills);
         assert!(details.kills.contains("Victim (Soldier)"));
         assert!(details.tags.contains("Tick 4200"));
+        assert!(details.tags.contains("Airshot"));
+        assert!(!details.tags.to_lowercase().contains("confirmed airshot"));
         assert!(details.tags.contains("Whole candidate"));
     }
 

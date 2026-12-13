@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TF2 • SourceTV candidate review</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#15191c;color:#f6f1e9;font:14px/1.4 "Segoe UI",system-ui,sans-serif;--muted:#b1bac1;--warm:#ffb273;--cool:#74dbd2}
+main{max-width:1600px;margin:auto;padding:18px 2.2vw;display:flex;flex-direction:column;height:100dvh}
+header,.flex,nav{display:flex;align-items:center;gap:10px}header{justify-content:space-between}h1,h2,p{margin:0}
+h1{font-size:23px}h2{font-size:19px}small,.muted,footer{color:var(--muted);font-size:12px}
+.kicker,th{font-size:11px;letter-spacing:1px;text-transform:uppercase;color:var(--warm);font-weight:700}
+nav{margin:14px 0;flex-wrap:wrap}button,input,select,summary{font:inherit;color:inherit}
+button,select,input[type=search],summary{border:1px solid #475057;background:#242a2f;border-radius:6px;padding:7px 10px;cursor:pointer}
+input[type=search]{flex:1;min-width:140px;cursor:text}input::placeholder{color:var(--muted)}
+button:hover,summary:hover{border-color:var(--warm)}button:focus-visible,summary:focus-visible,input:focus-visible{outline:2px solid var(--warm)}
+details{position:relative}summary{width:165px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#menu{position:absolute;top:42px;z-index:3;background:#262e34;border:1px solid #505c62;border-radius:8px;padding:12px;width:192px;box-shadow:0 16px 24px #10101088}
+#menu label{display:block;padding:3px;cursor:pointer;text-transform:capitalize}input{accent-color:var(--warm)}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(330px,36%);gap:14px;min-height:0;flex:1}
+.panel{border:1px solid #363e43;border-radius:10px;overflow:auto;background:#1c2125}
+table{border-collapse:collapse;text-align:left;width:100%;white-space:nowrap;font-variant-numeric:tabular-nums}
+td,th{padding:9px 11px;border-bottom:1px solid #343c40}th{position:sticky;top:0;background:#292f34;color:var(--muted);z-index:1}
+td button{padding:4px 10px;color:var(--warm);font-weight:600}tr.active{background:#34312e;box-shadow:inset 3px 0 var(--warm)}
+.active button{background:var(--warm);color:#211a15}tbody tr:hover{background:#30373c}
+td strong,.score{font-size:16px}td small{display:block}aside{padding:16px}
+aside .flex,.spread{justify-content:space-between}aside h2{margin:5px 0}#tags{margin:10px 0;color:var(--muted);overflow-wrap:anywhere}
+canvas{width:100%;height:145px;background:#15191c;border-radius:6px;display:block;margin-top:8px}
+#path{height:160px}#slider{width:100%;margin:10px 0 4px}#cues{display:flex;gap:5px;flex-wrap:wrap;margin:10px 0}#cues button{padding:4px 7px;font-size:12px}
+#numbers{font-weight:600;margin-top:12px;font-variant-numeric:tabular-nums}.blue{color:var(--cool)}.orange{color:var(--warm)}.red{color:#ff9986}.blu{color:#91c7ff}
+footer{margin-top:9px}#summary{white-space:nowrap}.extra{display:none}
+@media(min-width:1120px){.extra{display:table-cell}}
+@media(max-width:1100px){td,th{padding:7px 6px}main{padding:10px}body{font-size:13px}nav{margin:9px 0;gap:6px}.grid{gap:8px}aside{padding:11px}td button{padding:5px}#menu label{padding:1px}}
+@media(max-width:820px){main{height:auto}.grid{display:flex;flex-direction:column}#list{height:42vh}header{flex-wrap:wrap}.panel{max-width:100%}#menu{max-height:250px;overflow:auto}}
+</style>
+<main>
+<header><div><div class="kicker">TF2 Demo Toolkit &nbsp; / &nbsp; SourceTV</div><h1>Candidate review</h1></div><div id="summary"></div></header>
+<nav><input type="search" id="search" aria-label="Search" placeholder="Search tag, map, user or cue tick">
+<select id="demo" aria-label="Demo"><option value="">All demos</option></select>
+<details id="classes"><summary id="caption">All classes</summary><div id="menu"><div class="flex"><button id="all">All</button><button id="none">None</button></div></div></details>
+<select id="sort" aria-label="Order"><option>Highest score</option><option>Demo and tick</option></select><button id="reset">Reset filters</button></nav>
+<div class="grid">
+<section id="list" class="panel"><table><thead><tr><th>Keep</th><th>Score</th><th>Player</th><th>Highlight</th><th class="extra">Map</th><th>Review</th></tr></thead><tbody id="body"></tbody></table><p id="empty" hidden>No matching candidates. Try resetting filters.</p></section>
+<aside class="panel" id="detail"><div id="prompt">Choose Preview to inspect a candidate.</div>
+<div id="preview" hidden>
+<div class="flex"><span id="source" class="kicker"></span><span class="score orange" id="score"></span></div>
+<h2 id="title"></h2><div id="actor"></div><div id="identity" class="muted"></div><p id="tags"></p>
+<div class="flex muted"><span id="bounds"></span><span id="length"></span></div>
+<div id="numbers"></div><small><span class="orange">Speed</span> and <span class="blue">health</span> scale to separate peaks.</small><canvas id="chart" aria-label="Speed in orange and health in teal, scaled separately"></canvas>
+<input id="slider" type="range" aria-label="Demo tick" step="1"><div class="flex muted"><span id="start"></span><span id="tick"></span><span id="end"></span></div>
+<div id="cues"></div><p class="muted" id="padding"></p>
+<div class="kicker" style="margin-top:16px">Overhead movement</div>
+<canvas id="path" aria-label="Sampled XY path and current player position"></canvas>
+<p class="muted" id="coverage"></p></div></aside>
+</div>
+<footer>Local telemetry preview only. Keep marks last until reload. Preview never changes them or starts TF2. Gaps indicate missing or unmatched samples.</footer>
+</main>
+<script>
+const rows=__ROWS__;
+const $=id=>document.getElementById(id),kept=new Set(),roles=[...new Set(rows.map(r=>r.role))].sort();
+let active=null,samples=new Map();
+const human=s=>s==='confirmed_airshot'?'Airshot':s.replaceAll('_',' ').replace(/^./,c=>c.toUpperCase());
+function put(id,text){$(id).textContent=text}
+function el(tag,parent,text){const n=document.createElement(tag);parent.append(n);if(text!==undefined)n.textContent=text;return n}
+for(const name of new Set(rows.map(r=>r.demo)))el('option',$('demo'),name);
+for(const role of roles){
+ const label=el('label',$('menu')),box=el('input',label);box.type='checkbox';box.value=role;box.checked=true;box.onchange=refresh;label.append(' '+role)
+}
+const boxes=[...document.querySelectorAll('#menu input')];
+function checkAll(value){boxes.forEach(b=>b.checked=value);refresh()}
+$('all').onclick=()=>checkAll(true);$('none').onclick=()=>checkAll(false);
+$('reset').onclick=()=>{$('search').value='';$('demo').value='';$('sort').selectedIndex=0;checkAll(true)};
+document.addEventListener('click',e=>{if(!$('classes').contains(e.target))$('classes').open=false});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')$('classes').open=false});
+function refresh(){
+ const selected=boxes.filter(b=>b.checked).map(b=>b.value),q=$('search').value.toLowerCase().trim();
+ const names=selected.map(human).join(', ');$('caption').title=names||'No classes';
+ put('caption',selected.length===roles.length?'All classes':names||'No classes');
+ const list=rows.filter(r=>selected.includes(r.role)&&(!$('demo').value||r.demo===$('demo').value)&&
+ [r.map,r.demo,'user '+r.user,...r.cues,...r.tags,...r.tags.map(human)].join(' ').toLowerCase().includes(q));
+ list.sort((a,b)=>$('sort').selectedIndex?a.demo.localeCompare(b.demo)||a.cues[0]-b.cues[0]:b.score-a.score);
+ if(!list.includes(active)){active=null;$('preview').hidden=true;$('prompt').hidden=false}
+ $('body').replaceChildren();$('empty').hidden=!!list.length;
+ const count=()=>put('summary',list.length+' of '+rows.length+' candidates   ·   '+kept.size+' kept');count();
+ for(const r of list){
+  const tr=el('tr',$('body'));tr.classList.toggle('active',active===r);
+  const td=text=>el('td',tr,text),box=el('input',td());box.type='checkbox';box.checked=kept.has(r);
+  box.setAttribute('aria-label','Keep '+r.demo+' '+r.key);
+  box.onchange=()=>{if(box.checked)kept.add(r);else kept.delete(r);count()};
+  el('strong',td(),r.score);const who=td(human(r.role));who.className=r.team;el('small',who,'User '+r.user);
+  const tag=td(human(r.tag));el('small',tag,r.demo+' · '+r.cues[0]);td(r.map).className='extra';
+  const button=el('button',td(),'Preview');button.setAttribute('aria-label','Preview '+r.demo+' '+r.key);
+  button.onclick=()=>{document.querySelector('tr.active')?.classList.remove('active');tr.classList.add('active');openRow(r)}
+ }
+}
+function openRow(r){
+ active=r;samples=new Map(r.samples.map(s=>[s[0],s]));$('detail').scrollTop=0;
+ $('preview').hidden=false;$('prompt').hidden=true;
+ put('source',r.demo+'  /  '+r.map);put('score',r.score+' pts');put('title',human(r.tag));
+ put('actor',human(r.role)+' · '+r.team.toUpperCase()+' · User '+r.user);
+ put('identity',r.identity);put('tags',r.tags.map(human).join(' · '));
+ put('bounds','Demo ticks '+r.start+' – '+r.end);put('length',((r.end-r.start)*r.interval).toFixed(2)+' s');
+ put('start',r.start);put('end',r.end);put('padding','Saved padding  ·  '+(r.cues[0]-r.start)+' ticks before  /  '+(r.end-r.cues.at(-1))+' after');
+ put('coverage',samples.size+' matched ticks. Lines break at missing samples. The dot marks the selected tick.');
+ const range=$('slider');range.min=r.start;range.max=r.end;range.value=r.cues[0];$('cues').replaceChildren();
+ for(const t of r.cues){const b=el('button',$('cues'),'Cue '+t);b.onclick=()=>{range.value=t;draw()}}
+ draw()
+}
+function draw(){
+ if(!active)return;
+ const r=active,t=+$('slider').value,p=samples.get(t),data=r.samples;
+ put('tick','Tick '+t);$('numbers').replaceChildren();
+ if(p){el('span',$('numbers'),p[2]+' units/s').className='orange';el('span',$('numbers'),'   ·   '+p[1]+' HP').className='blue'}
+ else {
+ put('numbers','No sample at this tick. ');
+ if(data.length){
+ const nearest=data.reduce((a,b)=>Math.abs(a[0]-t)<=Math.abs(b[0]-t)?a:b)[0];
+ const jump=el('button',$('numbers'),'Go to '+nearest);
+ jump.onclick=()=>{$('slider').value=nearest;draw()}
+ }
+ }
+ for(const id of ['chart','path']){
+  const c=$(id),w=c.clientWidth,h=c.clientHeight,g=c.getContext('2d'),d=devicePixelRatio;
+  c.width=w*d;c.height=h*d;g.scale(d,d);if(!data.length)continue;
+  const values=i=>data.map(s=>s[i]),min=i=>Math.min(...values(i)),max=i=>Math.max(...values(i));
+  const x=k=>10+(w-20)*(k-r.start)/Math.max(1,r.end-r.start);
+  function line(point,color){
+   g.beginPath();g.strokeStyle=color;g.lineWidth=1.7;let prev;
+   for(const s of data){const xy=point(s);if(!prev||s[0]-prev[0]>1)g.moveTo(...xy);else g.lineTo(...xy);
+    g.fillStyle=color;g.fillRect(...xy,1.5,1.5);prev=s}g.stroke()
+  }
+  if(id==='chart'){
+   for(const k of r.cues){g.fillStyle='#626366';g.fillRect(x(k),0,2,h)}
+   for(const [i,color] of [[2,'#ffb273'],[1,'#74dbd2']]){
+    const peak=Math.max(1,max(i));line(s=>[x(s[0]),h-10-(h-20)*s[i]/peak],color)}
+   g.fillStyle='#fff';g.fillRect(x(t),0,1,h)
+  }else{
+   const scale=Math.min((w-24)/Math.max(1,max(3)-min(3)),(h-24)/Math.max(1,max(4)-min(4)));
+   const cx=(min(3)+max(3))/2,cy=(min(4)+max(4))/2;
+   const pos=s=>[w/2+(s[3]-cx)*scale,h/2-(s[4]-cy)*scale];
+   line(pos,'#74dbd2');if(p){g.fillStyle='#ffb273';g.beginPath();g.arc(...pos(p),5,0,Math.PI*2);g.fill()}
+  }
+ }
+}
+$('slider').oninput=draw;$('demo').onchange=refresh;$('sort').onchange=refresh;$('search').oninput=refresh;
+window.onresize=draw;refresh();document.querySelector('td button')?.click()
+</script></html>

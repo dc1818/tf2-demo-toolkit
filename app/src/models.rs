@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeSet, path::PathBuf};
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub const PLANTED_STICKY_KILL: &str = "planted_sticky_kill";
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct DemoContext {
     #[serde(default)]
     pub capture_type: String,
@@ -30,7 +32,7 @@ pub struct DemoContext {
     pub mode_evidence: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct TickTagGroup {
     #[serde(default)]
     pub demo_tick: i64,
@@ -40,7 +42,7 @@ pub struct TickTagGroup {
     pub tags: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Candidate {
     #[serde(default)]
     pub candidate_id: String,
@@ -112,13 +114,16 @@ impl Candidate {
         if let Some(tag) = self
             .tick_tags
             .iter()
-            .filter(|group| !group.tags.is_empty())
+            .filter(|group| group.tags.iter().any(|tag| tag != PLANTED_STICKY_KILL))
             .min_by_key(|group| group.demo_tick)
-            .and_then(|group| group.tags.iter().find(|tag| !tag.trim().is_empty()))
+            .and_then(|group| group.tags.iter().find(|tag| {
+                !tag.trim().is_empty() && tag.as_str() != PLANTED_STICKY_KILL
+            }))
         {
             return tag.clone();
         }
         if !self.primary_tag.trim().is_empty()
+            && self.primary_tag != PLANTED_STICKY_KILL
             && self.tags.iter().any(|tag| tag == &self.primary_tag)
         {
             return self.primary_tag.clone();
@@ -134,7 +139,9 @@ fn infer_primary_tag(
     sequence_tags: &[String],
     score_breakdown: &[Value],
 ) -> Option<String> {
-    let unique = tags.iter().filter(|tag| !tag.trim().is_empty()).collect::<BTreeSet<_>>();
+    let unique = tags.iter().filter(|tag| {
+        !tag.trim().is_empty() && tag.as_str() != PLANTED_STICKY_KILL
+    }).collect::<BTreeSet<_>>();
     unique
         .into_iter()
         .map(|tag| {
@@ -252,6 +259,9 @@ pub struct AppSettings {
     /// manual HLAE sessions. Session ownership, offline safety, demo loading,
     /// and the automatic TF2 CFG polling queue remain managed by the Helper.
     pub manual_hlae_launch_options: String,
+    pub batch_launch_options: String,
+    pub batch_group_victims: bool,
+    pub batch_short_names: bool,
     pub performance_profile: String,
     pub lead_seconds: u32,
     pub outro_seconds: u32,
@@ -448,7 +458,9 @@ impl Default for AppSettings {
         Self {
             onboarding: crate::guide::Progress::default(),
             show_tooltips: true, last_demo_directory: PathBuf::new(), output_directory: crate::parse_exports::default_location(), group_parse_exports: true, item_schema: PathBuf::new(), tf2_executable: PathBuf::new(),
-            hlae_executable: PathBuf::new(), ffmpeg_executable: PathBuf::new(), recording_output_directory: PathBuf::new(), manual_hlae_launch_options: String::new(), performance_profile: "Medium".into(),
+            hlae_executable: PathBuf::new(), ffmpeg_executable: PathBuf::new(), recording_output_directory: PathBuf::new(), manual_hlae_launch_options: String::new(),
+            batch_launch_options: String::new(), batch_group_victims: false, batch_short_names: false,
+            performance_profile: "Medium".into(),
             lead_seconds: 8, outro_seconds: 3,
             capture_fps: 120, jpg_quality: 90, recording_format: "MP4 - Standard".into(), resolution: "2560x1440".into(),
             mp4_compatibility: "DaVinci Resolve / Universal".into(), mp4_video_codec: "H.264 / libx264".into(),

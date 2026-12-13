@@ -24,6 +24,7 @@ use crate::{
 const ONE_SECOND_TICKS: i64 = 67;
 const DEMO_READY_MARKER: &str = "TF2FRAG_MANUAL_PAUSED_AT_START";
 const DEMO_RELOAD_MARKER: &str = "TF2FRAG_MANUAL_SAFE_RESTART_FROM_ZERO";
+const HLAE_KEYFRAME_HEADER: &str = "passed? selected? id : tick[offset]";
 const DEMO_READY_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const DIRECT_CONTROL_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const DIRECTOR_ACTION_ACK_TIMEOUT: Duration = Duration::from_secs(8);
@@ -45,6 +46,263 @@ pub fn run(session_path: PathBuf) -> Result<()> {
             &format!("status=DIRECTOR_FAILED\nerror={error:#}"));
     }
     result
+}
+
+use crate::edits::{Edit, Editor};
+use slint::Model;
+use std::collections::BTreeSet;
+
+// Never use the row number as HLAE's key ID. Identity and selection are
+// invalidated together when a fresh print differs, even if the count matches.
+#[derive(Default)]
+struct EditSession {
+    keys: Vec<(i32, i64)>,
+    checked: BTreeSet<i32>,
+    preview: Option<Edit>,
+    editor: Editor,
+}
+
+fn drag_preview(keys: &[(i32, i64)], id: i32, target: i64, range: TimelineRange) -> Result<i64> {
+    let source = keys
+        .iter()
+        .find(|k| k.0 == id)
+        .context("Select a current key")?
+        .1;
+    if target < 0 || target < range.first || target > range.last {
+        bail!("Outside the visible timeline");
+    }
+    if source == target {
+        bail!("Key already at that tick");
+    }
+    if keys.iter().any(|k| k.1 == target) {
+        bail!("Tick {target} is occupied. Choose another tick.");
+    }
+    Ok(source)
+}
+
+fn edit_status(
+    strip: &DirectorStripWindow,
+    card: &DirectorCardWindow,
+    message: &str,
+    pending: bool,
+) {
+    strip.set_edit_message(message.into());
+    card.set_edit_message(message.into());
+    strip.set_has_preview(pending);
+    card.set_has_preview(pending);
+}
+
+impl EditSession {
+    fn cancel(&mut self, strip: &DirectorStripWindow, card: &DirectorCardWindow) {
+        strip.set_drag_id(-1);
+        if !self.editor.busy() {
+            self.preview = None;
+            edit_status(strip, card, "", false);
+        }
+    }
+
+    fn select(
+        &mut self,
+        strip: &DirectorStripWindow,
+        card: &DirectorCardWindow,
+        toggle: Option<i32>,
+    ) {
+        if self.editor.busy() {
+            return;
+        }
+        self.cancel(strip, card);
+        match toggle {
+            Some(id) if self.keys.iter().any(|k| k.0 == id) => {
+                if !self.checked.remove(&id) {
+                    self.checked.insert(id);
+                }
+            }
+            Some(_) => return,
+            None if self.checked.len() == self.keys.len() => self.checked.clear(),
+            None => self.checked.extend(self.keys.iter().map(|k| k.0)),
+        }
+        let model = card.get_keyframes();
+        for index in 0..model.row_count() {
+            if let Some(mut row) = model.row_data(index) {
+                let checked = self.checked.contains(&row.id);
+                if checked != row.checked {
+                    row.checked = checked;
+                    model.set_row_data(index, row);
+                }
+            }
+        }
+        card.set_checked_count(self.checked.len() as i32);
+    }
+
+    fn sync(
+        &mut self,
+        strip: &DirectorStripWindow,
+        card: &DirectorCardWindow,
+        keys: Vec<(i32, i64)>,
+    ) {
+        if keys != self.keys {
+            self.cancel(strip, card);
+            self.checked.clear();
+            card.set_checked_count(0);
+            self.keys = keys;
+        }
+        {
+            match self.editor.snapshot(&self.keys) {
+                Ok(true) => edit_status(strip, card, "Camera path verified", false),
+                Ok(false) => (),
+                Err(err) => edit_status(strip, card, &format!("Verification failed: {err}"), false),
+            }
+            set_demo_actions_enabled(strip, card, !self.editor.busy());
+        }
+        card.set_can_undo(self.editor.can_undo());
+    }
+}
+
+fn bind_edits(
+    strip: &DirectorStripWindow,
+    card: &DirectorCardWindow,
+    session: Rc<DirectorSession>,
+    queue: Rc<RefCell<DirectorActionQueue>>,
+    direct: Option<Sender<DirectActionRequest>>,
+    ready: Rc<Cell<bool>>,
+    timeline: Rc<Cell<TimelineRange>>,
+) -> Rc<RefCell<EditSession>> {
+    let edits = Rc::new(RefCell::new(EditSession::default()));
+    let weak_strip = strip.as_weak();
+    let weak_card = card.as_weak();
+    let current = edits.clone();
+    let with_ui =
+        move |f: &mut dyn FnMut(&DirectorStripWindow, &DirectorCardWindow, &mut EditSession)| {
+            if let (Some(strip), Some(card)) = (weak_strip.upgrade(), weak_card.upgrade()) {
+                if let Ok(mut state) = current.try_borrow_mut() {
+                    if ready.get() && !state.editor.busy() {
+                        f(&strip, &card, &mut state);
+                    }
+                }
+            }
+        };
+    let ui = with_ui.clone();
+    card.on_toggle_key(move |id| ui(&mut |s, c, e| e.select(s, c, Some(id))));
+    let ui = with_ui.clone();
+    card.on_select_all(move || ui(&mut |s, c, e| e.select(s, c, None)));
+    let ui = with_ui.clone();
+    strip.on_preview_drag(move |id, tick| {
+        ui(&mut |s, c, e| {
+            e.preview = None;
+            let target = i64::from(tick);
+            match drag_preview(&e.keys, id, target, timeline.get()) {
+                Ok(source) => {
+                    e.preview = Some(Edit::Drag { id, target });
+                    edit_status(s, c, &format!("Key {id}   {source} -> {target}"), true);
+                }
+                Err(err) => edit_status(s, c, &err.to_string(), false),
+            }
+        })
+    });
+    let ui = with_ui.clone();
+    card.on_preview_fov(move |text, relative| {
+        ui(&mut |s, c, e| {
+            e.preview = None;
+            let ids: Vec<i32> = e.checked.iter().copied().collect();
+            let value = match parse_finite_number(text.as_str(), "FOV") {
+                Ok(n)
+                    if !ids.is_empty()
+                        && (if relative {
+                            n.abs() <= 178.
+                        } else {
+                            (1.0..=179.0).contains(&n)
+                        }) =>
+                {
+                    n
+                }
+                _ => {
+                    return edit_status(s, c, "Select keys and enter a valid FOV or offset", false)
+                }
+            };
+            let change = if relative {
+                format!("Offset FOV {value:+}")
+            } else {
+                format!("Set FOV to {value}")
+            };
+            edit_status(s, c, &format!("{change} on {} selected", ids.len()), true);
+            e.preview = Some(Edit::Fov {
+                ids,
+                value,
+                relative,
+            });
+        })
+    });
+    let ui = with_ui.clone();
+    let cancel = move || ui(&mut |s, c, e| e.cancel(s, c));
+    strip.on_cancel_edit(cancel.clone());
+    card.on_cancel_edit(cancel);
+
+    let send = move |action: Option<Edit>| {
+        with_ui(&mut |s, c, e| {
+            let Some(edit) = action.clone().or_else(|| e.preview.take()) else {
+                return;
+            };
+            e.preview = None;
+            match e.editor.begin(&session.campath_file, &e.keys, edit) {
+                Ok(command) => {
+                    set_demo_actions_enabled(s, c, false);
+                    edit_status(
+                        s,
+                        c,
+                        "Saving a backup and verifying the camera path...",
+                        false,
+                    );
+                    c.set_can_undo(false);
+                    dispatch_director_action(
+                        direct.as_ref(),
+                        &queue,
+                        c,
+                        command,
+                        "BACK UP CAMERA PATH".into(),
+                    );
+                }
+                Err(err) => edit_status(s, c, &err.to_string(), false),
+            }
+        })
+    };
+    let apply = send.clone();
+    let apply = move || apply(None);
+    strip.on_apply_edit(apply.clone());
+    card.on_apply_edit(apply);
+    let undo = send.clone();
+    card.on_undo_edit(move || undo(Some(Edit::Undo)));
+    let current = edits.clone();
+    card.on_clear_all(move || {
+        let keys = current.borrow().keys.clone();
+        if keys.is_empty() || current.borrow().editor.busy() { return; }
+        let choice = rfd::MessageDialog::new()
+            .set_title("Clear all camera keyframes?")
+            .set_description(format!("Clear all {} keyframes from the current camera path? The Director will save a backup before clearing.",keys.len()))
+            .set_level(rfd::MessageLevel::Warning)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if choice == rfd::MessageDialogResult::Yes && current.borrow().keys == keys {
+            send(Some(Edit::Clear));
+        }
+    });
+    edits
+}
+
+#[cfg(test)]
+#[test]
+fn drag_targets_are_exact_and_never_overwrite_existing_ticks() {
+    let keys = [(9, 100), (4, 108), (12, 108)];
+    let range = TimelineRange {
+        first: 60,
+        last: 120,
+    };
+    for t in [59, 100, 108, 121] {
+        assert!(drag_preview(&keys, 9, t, range).is_err());
+    }
+    assert!(drag_preview(&keys, 2, 107, range).is_err());
+    for t in [60, 107, 109, 120] {
+        assert_eq!(drag_preview(&keys, 9, t, range).unwrap(), 100);
+    }
 }
 
 fn run_inner(session_path: PathBuf) -> Result<()> {
@@ -77,6 +335,7 @@ fn run_inner(session_path: PathBuf) -> Result<()> {
     let highlighted_cue = Rc::new(Cell::new(None::<usize>));
     let selected_keyframe = Rc::new(Cell::new(None::<(i32, i64)>));
     let last_tick = Rc::new(Cell::new(session.start_tick));
+    let timeline = Rc::new(Cell::new(TimelineRange::fit(session.start_tick, session.end_tick, &[])));
 
     let shortcut_key = |id: &str, fallback: &str| {
         session
@@ -134,23 +393,7 @@ fn run_inner(session_path: PathBuf) -> Result<()> {
         .into(),
     );
 
-    let cue_rows = session
-        .cues
-        .iter()
-        .enumerate()
-        .map(|(index, cue)| CueRow {
-            tick: to_ui_tick(cue.tick),
-            position: session.cue_position(cue.tick),
-            label: SharedString::from(if cue.label.is_empty() {
-                format!("FRAG {}", index + 1)
-            } else {
-                cue.label.clone()
-            }),
-            tags: cue.tags.join(", ").into(),
-            victims: cue.victims.join(", ").into(),
-        })
-        .collect::<Vec<_>>();
-    strip.set_cues(ModelRc::new(VecModel::from(cue_rows)));
+    set_timeline_cues(&strip, &session, timeline.get());
     let empty_keyframes = ModelRc::new(VecModel::from(Vec::<KeyframeRow>::new()));
     strip.set_keyframes(empty_keyframes.clone());
     card.set_keyframes(empty_keyframes);
@@ -176,6 +419,7 @@ fn run_inner(session_path: PathBuf) -> Result<()> {
         &strip,
         &card,
         &session,
+        timeline.get(),
         session.start_tick,
         false,
         highlighted_cue.get(),
@@ -277,6 +521,7 @@ fn run_inner(session_path: PathBuf) -> Result<()> {
         let panel_visible = panel_visible.clone();
         let selected_keyframe = selected_keyframe.clone();
         let demo_ready = demo_ready.clone();
+        let timeline = timeline.clone();
         strip.on_cue_activated(move |index| {
             if !demo_ready.get() {
                 return;
@@ -293,7 +538,7 @@ fn run_inner(session_path: PathBuf) -> Result<()> {
             };
             clear_selected_keyframe(&strip, &card, &selected_keyframe);
             strip.set_selected_cue_index(index.min(i32::MAX as usize) as i32);
-            update_playback_state(&strip, &card, &session, last_tick.get(), true, Some(index));
+            update_playback_state(&strip, &card, &session, timeline.get(), last_tick.get(), true, Some(index));
             set_panel_visibility(&strip, &card, &panel_visible, true);
         });
     }
@@ -355,6 +600,10 @@ fn run_inner(session_path: PathBuf) -> Result<()> {
                 return;
             }
             let tick = card.get_selected_keyframe_tick() as i64;
+            if selected_keyframe.get() != Some((id, tick)) {
+                card.set_command_status("SELECT A CURRENT KEYFRAME FIRST".into());
+                return;
+            }
             match build_keyframe_action(
                 id,
                 tick,
@@ -594,6 +843,8 @@ fn run_inner(session_path: PathBuf) -> Result<()> {
         });
     }
 
+    let edits = bind_edits(&strip, &card, session.clone(), action_queue.clone(),
+        direct_action_sender.clone(), demo_ready.clone(), timeline.clone());
     let telemetry_timer = Timer::default();
     {
         let weak_strip = strip.as_weak();
@@ -615,11 +866,16 @@ fn run_inner(session_path: PathBuf) -> Result<()> {
         let mut reported_error = false;
         let mut keyframe_refresh_due = None::<Instant>;
         let mut keyframe_snapshot_gate = KeyframeSnapshotGate::default();
-        let mut transient_empty_retries = 0_u8;
+        let mut unverified_snapshot_retries = 0_u8;
         telemetry_timer.start(TimerMode::Repeated, Duration::from_millis(15), move || {
             let (Some(strip), Some(card)) = (weak_strip.upgrade(), weak_card.upgrade()) else {
                 return;
             };
+            #[cfg(target_os = "windows")]
+            if strip.get_interaction_mode() && global_key_is_down(0x1B)
+                && (strip.get_has_preview() || strip.get_drag_id() >= 0) {
+                edits.borrow_mut().cancel(&strip, &card);
+            }
             polls = polls.saturating_add(1);
             match tail.poll(&session.telemetry_marker_prefix) {
                 Ok(poll) => {
@@ -632,6 +888,20 @@ fn run_inner(session_path: PathBuf) -> Result<()> {
                         );
                     }
                     if poll.demo_loading {
+                        *edits.borrow_mut() = EditSession::default();
+                        card.set_checked_count(0);
+                        card.set_can_undo(false);
+                        edits.borrow_mut().cancel(&strip, &card);
+                        let model = card.get_keyframes();
+                        for index in 0..model.row_count() {
+                            if let Some(mut row) = model.row_data(index) {
+                                if row.checked {
+                                    row.checked = false;
+                                    model.set_row_data(index, row);
+                                }
+                            }
+                        }
+                        keyframe_snapshot_gate.empty_snapshot_authorized = false;
                         demo_ready.set(false);
                         clear_selected_keyframe(&strip, &card, &selected_keyframe);
                         set_demo_actions_enabled(&strip, &card, false);
@@ -671,7 +941,7 @@ fn run_inner(session_path: PathBuf) -> Result<()> {
                     if !demo_ready.get() {
                         return;
                     }
-                    if poll.load_campath_requested {
+                    if poll.load_campath_requested && !edits.borrow().editor.busy() {
                         append_telemetry_diagnostic(
                             &telemetry_diagnostic,
                             "status=LOAD_CAMPATH_FILE_PICKER_REQUESTED",
@@ -683,7 +953,8 @@ fn run_inner(session_path: PathBuf) -> Result<()> {
                         );
                     }
                     if poll.keyframes_refreshing {
-                        transient_empty_retries = 0;
+                        clear_selected_keyframe(&strip, &card, &selected_keyframe);
+                        unverified_snapshot_retries = 0;
                         // Keep the last complete HLAE table visible while the next
                         // print is still arriving. Clearing it here caused every
                         // mutation/seek to flash an empty timeline.
@@ -699,31 +970,40 @@ fn run_inner(session_path: PathBuf) -> Result<()> {
                     if poll.keyframe_empty_snapshot_authorized {
                         keyframe_snapshot_gate.authorize_empty_snapshot();
                     }
+                    let mut retry_snapshot = false;
                     if let Some(keys) = poll.keyframe_snapshot {
                         if keyframe_snapshot_gate.accept(keys.len()) {
-                            transient_empty_retries = 0;
+                            unverified_snapshot_retries = 0;
+                            // Keep recording bounds unchanged. Reproject the playhead
+                            // immediately even if the demo is paused during a path load.
+                            let range = TimelineRange::fit(session.start_tick, session.end_tick, &keys);
+                            if timeline.replace(range) != range {
+                                set_timeline_cues(&strip, &session, range);
+                                strip.set_current_position(range.position(last_tick.get()));
+                            }
+                            let mut edit = edits.borrow_mut();
+                            edit.sync(&strip, &card, keys.iter().map(|key| (key.id,key.tick)).collect());
                             let rows = keys
                                 .iter()
-                                .filter(|key| {
-                                    key.tick >= session.start_tick && key.tick <= session.end_tick
-                                })
                                 .map(|key| KeyframeRow {
                                     // HLAE prints and consumes this exact signed-int index.
                                     // Do not replace it with an overlay-generated identifier.
                                     id: key.id,
                                     tick: to_ui_tick(key.tick),
-                                    position: session.cue_position(key.tick),
+                                    position: range.position(key.tick),
+                                    checked: edit.checked.contains(&key.id),
                                 })
                                 .collect::<Vec<_>>();
                             append_telemetry_diagnostic(
                                 &telemetry_diagnostic,
-                                &format!("status=KEYFRAMES_SYNCED visible_count={}", rows.len()),
+                                &format!("status=KEYFRAMES_SYNCED visible_count={} view_start={} view_end={}", rows.len(), range.first, range.last),
                             );
+                            drop(edit);
                             let model = ModelRc::new(VecModel::from(rows));
                             strip.set_keyframes(model.clone());
                             card.set_keyframes(model);
-                            if let Some((selected_id, _)) = selected_keyframe.get() {
-                                if let Some(key) = keys.iter().find(|key| key.id == selected_id) {
+                            if let Some(identity) = selected_keyframe.get() {
+                                if let Some(key) = keys.iter().find(|key| (key.id, key.tick) == identity) {
                                     set_selected_keyframe(
                                         &strip,
                                         &card,
@@ -744,15 +1024,23 @@ fn run_inner(session_path: PathBuf) -> Result<()> {
                             card.set_command_status(
                                 "SEEK SETTLING — KEEPING LAST VERIFIED KEYFRAMES".into(),
                             );
-                            // Retry a bounded number of times. The markers stay
-                            // visible even if HLAE continues returning a transient
-                            // empty table, and the timer cannot become a busy loop.
-                            if transient_empty_retries < 2 {
-                                transient_empty_retries += 1;
-                                keyframe_refresh_due =
-                                    Some(Instant::now() + Duration::from_millis(300));
-                            }
+                            retry_snapshot = true;
                         }
+                    } else if poll.keyframe_snapshot_invalid {
+                        append_telemetry_diagnostic(
+                            &telemetry_diagnostic,
+                            "status=INCOMPLETE_KEYFRAME_SNAPSHOT_REJECTED",
+                        );
+                        card.set_command_status(
+                            "KEYFRAMES REFRESHING — KEEPING LAST VERIFIED MARKERS".into(),
+                        );
+                        retry_snapshot = true;
+                    }
+                    // Malformed and transient empty tables share one retry
+                    // budget. Neither can replace the last complete models.
+                    if retry_snapshot && unverified_snapshot_retries < 2 {
+                        unverified_snapshot_retries += 1;
+                        keyframe_refresh_due = Some(Instant::now() + Duration::from_millis(300));
                     }
                     for sequence in poll.action_acks {
                         let status = action_queue.borrow_mut().acknowledge(sequence);
@@ -770,6 +1058,23 @@ fn run_inner(session_path: PathBuf) -> Result<()> {
                             "tf2frag_manual_sync_keyframes".into(),
                             "REFRESH KEYFRAME MARKERS".into(),
                         );
+                    }
+                    {
+                        let mut edit = edits.borrow_mut();
+                        if edit.editor.busy() {
+                            match edit.editor.poll() {
+                                Ok(Some((command, label))) => {
+                                    dispatch_director_action(direct_action_sender.as_ref(),
+                                        &action_queue, &card, command, label);
+                                }
+                                Ok(None) => (),
+                                Err(error) => edit_status(&strip, &card, &format!("Edit failed: {error}"), false),
+                            }
+                            if !edit.editor.busy() {
+                                set_demo_actions_enabled(&strip, &card, true);
+                                card.set_can_undo(edit.editor.can_undo());
+                            }
+                        }
                     }
                     if !poll.tick_updates.is_empty() {
                         for update in poll.tick_updates {
@@ -800,6 +1105,7 @@ fn run_inner(session_path: PathBuf) -> Result<()> {
                             &strip,
                             &card,
                             &session,
+                            timeline.get(),
                             last_tick.get(),
                             true,
                             highlighted_cue.get(),
@@ -886,16 +1192,59 @@ fn set_demo_actions_enabled(strip: &DirectorStripWindow, card: &DirectorCardWind
     card.set_actions_enabled(enabled);
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct TimelineRange {
+    first: i64,
+    last: i64,
+}
+
+impl TimelineRange {
+    fn fit(first: i64, last: i64, keys: &[ParsedCampathKey]) -> Self {
+        keys.iter().fold(Self { first, last }, |span, key| Self {
+            first: span.first.min(key.tick),
+            last: span.last.max(key.tick),
+        })
+    }
+
+    fn position(self, tick: i64) -> f32 {
+        let width = (self.last as i128 - self.first as i128).max(1);
+        ((tick as i128 - self.first as i128) as f64 / width as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+fn set_timeline_cues(strip: &DirectorStripWindow, session: &DirectorSession, range: TimelineRange) {
+    strip.set_range_start(to_ui_tick(range.first));
+    strip.set_range_end(to_ui_tick(range.last));
+    let cue_rows = session
+        .cues
+        .iter()
+        .enumerate()
+        .map(|(index, cue)| CueRow {
+            tick: to_ui_tick(cue.tick),
+            position: range.position(cue.tick),
+            label: SharedString::from(if cue.label.is_empty() {
+                format!("FRAG {}", index + 1)
+            } else {
+                cue.label.clone()
+            }),
+            tags: cue.tags.join(", ").into(),
+            victims: cue.victims.join(", ").into(),
+        })
+        .collect::<Vec<_>>();
+    strip.set_cues(ModelRc::new(VecModel::from(cue_rows)));
+}
+
 fn update_playback_state(
     strip: &DirectorStripWindow,
     card: &DirectorCardWindow,
     session: &DirectorSession,
+    range: TimelineRange,
     tick: i64,
     telemetry_active: bool,
     highlighted_cue: Option<usize>,
 ) {
     strip.set_current_tick(to_ui_tick(tick));
-    strip.set_current_position(session.cue_position(tick));
+    strip.set_current_position(range.position(tick));
     strip.set_telemetry_active(
         telemetry_active
             || matches!(
@@ -1069,13 +1418,29 @@ fn choose_and_load_campath(
     };
 
     match validated_campath_load_command(&path) {
-        Ok((command, point_count)) => dispatch_director_action(
-            direct,
-            queue,
-            card,
-            command,
-            format!("LOAD CAMPATH • {point_count} KEYFRAME(S)"),
-        ),
+        Ok((command, point_count, repeated)) => {
+            if repeated > 0 {
+                let choice = rfd::MessageDialog::new()
+                    .set_title("Repeated campath times")
+                    .set_description(format!(
+                        "{repeated} of {point_count} points repeat an exact time. HLAE may merge those points. Load the path anyway?"
+                    ))
+                    .set_level(rfd::MessageLevel::Warning)
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show();
+                if choice != rfd::MessageDialogResult::Yes {
+                    card.set_command_status("CAMPATH LOAD CANCELED".into());
+                    return;
+                }
+            }
+            dispatch_director_action(
+                direct,
+                queue,
+                card,
+                command,
+                format!("LOAD CAMPATH • {point_count} XML POINT(S)"),
+            );
+        }
         Err(error) => {
             let message = format!("The selected file is not a valid HLAE campath XML.\n\n{error:#}");
             card.set_command_status("CAMPATH NOT LOADED • INVALID XML".into());
@@ -1089,8 +1454,8 @@ fn choose_and_load_campath(
     }
 }
 
-fn validated_campath_load_command(path: &Path) -> Result<(String, usize)> {
-    let point_count = validate_campath_xml(path)?;
+fn validated_campath_load_command(path: &Path) -> Result<(String, usize, usize)> {
+    let (point_count, repeated) = validate_campath_xml(path)?;
     if !path.is_absolute() {
         bail!("the selected campath path is not absolute");
     }
@@ -1109,10 +1474,11 @@ fn validated_campath_load_command(path: &Path) -> Result<(String, usize)> {
             "mirv_input end; mirv_campath load \"{command_path}\"; thirdperson; r_drawviewmodel 0; mirv_campath enabled 1; echo {DIRECTOR_KEYFRAME_DIRTY_MARKER}"
         ),
         point_count,
+        repeated,
     ))
 }
 
-fn validate_campath_xml(path: &Path) -> Result<usize> {
+fn validate_campath_xml(path: &Path) -> Result<(usize, usize)> {
     if !path.is_file() {
         bail!("the selected path is not a file");
     }
@@ -1143,6 +1509,7 @@ fn validate_campath_xml(path: &Path) -> Result<usize> {
         .find(|node| node.is_element() && node.tag_name().name() == "points")
         .context("the <campath> element does not contain <points>")?;
 
+    let mut times = std::collections::HashSet::new();
     let mut point_count = 0_usize;
     for point in points
         .children()
@@ -1161,6 +1528,11 @@ fn validate_campath_xml(path: &Path) -> Result<usize> {
             })?;
             if !number.is_finite() {
                 bail!("campath point {point_count} has a non-finite '{attribute}' value");
+            }
+            // HLAE indexes by floating-point time. Distinct times may share
+            // an approximate demo tick, and both signs of zero compare equal.
+            if attribute == "t" {
+                times.insert(if number == 0.0 { 0 } else { number.to_bits() });
             }
         }
 
@@ -1195,7 +1567,7 @@ fn validate_campath_xml(path: &Path) -> Result<usize> {
     if point_count == 0 {
         bail!("the campath does not contain any <p> keyframes");
     }
-    Ok(point_count)
+    Ok((point_count, point_count - times.len()))
 }
 
 struct DirectActionRequest {
@@ -1519,6 +1891,9 @@ fn build_keyframe_action(
     if id < 0 {
         bail!("HLAE keyframe ID must be zero or greater");
     }
+    if tick < 0 && matches!(action, "Go to keyframe" | "Go to 1 sec before") {
+        bail!("a negative path tick cannot be used for demo playback");
+    }
     let select = format!("mirv_campath select #{id} #{id}");
     let command = match action {
         "Edit keyframe" => build_keyframe_edit(id, &select, setting, value)?,
@@ -1526,7 +1901,7 @@ fn build_keyframe_action(
         "Go to 1 sec before" => {
             let target = tick
                 .saturating_sub(ONE_SECOND_TICKS)
-                .max(clip_start_tick)
+                .max(if tick < clip_start_tick { 0 } else { clip_start_tick })
                 .max(0);
             format!("demo_gototick {target} 0 1; echo {tick_marker_prefix} {target}")
         }
@@ -2122,6 +2497,11 @@ impl TickLogTail {
 
     fn consume_line(&mut self, line: &str, prefix: &str, poll: &mut TelemetryPoll) {
         if line_starts_demo_load(line) {
+            // A print started before a restart cannot describe the new session.
+            self.keyframe_capture = None;
+            poll.keyframe_snapshot = None;
+            poll.keyframe_empty_snapshot_authorized = false;
+            poll.demo_ready = false;
             poll.demo_loading = true;
         }
         if line_marks_demo_ready(line) {
@@ -2148,9 +2528,10 @@ impl TickLogTail {
             poll.keyframe_empty_snapshot_authorized = true;
         }
         if line.contains(DIRECTOR_KEYFRAME_BEGIN_PREFIX) {
+            poll.keyframe_snapshot = None;
             self.keyframe_capture = Some(Vec::new());
             self.keyframe_capture_invalid = false;
-            self.keyframe_capture_saw_header = false;
+            self.keyframe_capture_saw_header = line.contains(HLAE_KEYFRAME_HEADER);
             return;
         }
         if line.contains(DIRECTOR_KEYFRAME_END_PREFIX) {
@@ -2159,41 +2540,40 @@ impl TickLogTail {
                 // verified marker set. A truly empty path has no data rows and
                 // remains a valid empty snapshot.
                 if !self.keyframe_capture_invalid && self.keyframe_capture_saw_header {
+                    poll.keyframe_snapshot_invalid = false;
                     poll.keyframe_snapshot = Some(snapshot);
+                } else {
+                    poll.keyframe_snapshot_invalid = true;
                 }
             }
             self.keyframe_capture_invalid = false;
             self.keyframe_capture_saw_header = false;
             return;
         }
-        // HLAE prints a header and dashed separators before its rows. They are
-        // part of the active capture, not an empty snapshot boundary.
-        if self.keyframe_capture.is_some()
-            && (line.contains("passed? selected? id : tick[offset]")
-                || line.trim_end().ends_with("----"))
-        {
-            if line.contains("passed? selected? id : tick[offset]") {
-                self.keyframe_capture_saw_header = true;
-            }
+        // A pure separator has no row delimiter. Keep row-shaped lines in
+        // the parser even if a truncated tick is followed by dashes.
+        if self.keyframe_capture.is_some() && line.contains(HLAE_KEYFRAME_HEADER) {
+            self.keyframe_capture_saw_header = true;
             return;
         }
         if let (Some(capture), Some(key)) =
             (self.keyframe_capture.as_mut(), parse_campath_key(line))
         {
-            capture.push(key);
+            if usize::try_from(key.id).ok() == Some(capture.len())
+                && i32::try_from(key.tick).is_ok()
+            {
+                capture.push(key);
+            } else {
+                self.keyframe_capture_invalid = true;
+            }
             return;
         }
         if self.keyframe_capture.is_some() && line.contains(" : ") {
             self.keyframe_capture_invalid = true;
             return;
         }
-        if is_campath_identity_mutation(line) {
-            self.keyframe_capture = None;
-            self.keyframe_capture_invalid = false;
-            self.keyframe_capture_saw_header = false;
-            poll.keyframes_refreshing = true;
-        }
-        if line.contains(DIRECTOR_KEYFRAME_DIRTY_MARKER) {
+        if is_campath_identity_mutation(line) || line.contains(DIRECTOR_KEYFRAME_DIRTY_MARKER) {
+            poll.keyframe_snapshot = None;
             self.keyframe_capture = None;
             self.keyframe_capture_invalid = false;
             self.keyframe_capture_saw_header = false;
@@ -2223,6 +2603,7 @@ struct TelemetryPoll {
     demo_ready: bool,
     tick_updates: Vec<TickUpdate>,
     keyframe_snapshot: Option<Vec<ParsedCampathKey>>,
+    keyframe_snapshot_invalid: bool,
     keyframes_refreshing: bool,
     keyframe_empty_snapshot_authorized: bool,
     action_acks: Vec<u64>,
@@ -2292,15 +2673,49 @@ fn parse_action_ack(line: &str) -> Option<u64> {
 
 fn parse_campath_key(line: &str) -> Option<ParsedCampathKey> {
     let (left, right) = line.split_once(" : ")?;
+    // If the console joined row prefixes, accepting just the first row
+    // would silently drop the next key.
+    if right.contains(" : ") {
+        return None;
+    }
     let mut fields = left.split_whitespace().rev();
     let id = fields.next()?.parse::<i32>().ok()?;
     let selected = fields.next()?.eq_ignore_ascii_case("Y");
     // AdvancedFX removed commas from mirv_campath print in newer releases.
     // The tick remains the first field in both the old comma-separated and
     // current whitespace-separated formats.
-    let tick_text = right.split_whitespace().next()?.trim_end_matches(',');
-    let tick = parse_campath_tick(tick_text)?;
+    let tick_field = right.trim_start();
+    let tick_field = tick_field.strip_prefix(',').unwrap_or(tick_field);
+    let tick_text = tick_field.split_whitespace().next()?.trim_end_matches(',');
+    let tick = parse_campath_tick(tick_text).or_else(|| parse_joined_campath_tick(tick_text))?;
     Some(ParsedCampathKey { id, tick, selected })
+}
+
+fn parse_joined_campath_tick(value: &str) -> Option<i64> {
+    // Some Source console logs join HLAE's separate tick and demo-clock
+    // writes. Only split a sub-hour clock at an unambiguous boundary.
+    let (minutes_and_tick, clock_end) = value.split_once('m')?;
+    let (seconds, trailing_tick) = clock_end.split_once('s')?;
+    let is_clock_field = |field: &str, width| {
+        !field.is_empty()
+            && field.len() <= width
+            && field.bytes().all(|byte| byte.is_ascii_digit())
+            && field.parse::<u8>().is_ok_and(|number| number < 60)
+    };
+    if !is_clock_field(seconds, 2) {
+        return None;
+    }
+    if !trailing_tick.is_empty() {
+        return (minutes_and_tick.len() == 2 && is_clock_field(minutes_and_tick, 2))
+            .then(|| parse_campath_tick(trailing_tick))
+            .flatten();
+    }
+    let boundary = minutes_and_tick.len().checked_sub(2)?;
+    let minutes = minutes_and_tick.get(boundary..)?;
+    if !is_clock_field(minutes, 2) {
+        return None;
+    }
+    parse_campath_tick(minutes_and_tick.get(..boundary)?)
 }
 
 fn parse_campath_tick(value: &str) -> Option<i64> {
@@ -2680,13 +3095,63 @@ mod tests {
 <p t="2.50" x="40" y="50" z="60" qw="1" qx="0" qy="0" qz="0" fov="90" />
 </points></campath>"#,
         );
-        let (command, point_count) = validated_campath_load_command(&path).unwrap();
+        let (command, point_count, repeated) = validated_campath_load_command(&path).unwrap();
+        assert_eq!(repeated, 0);
         let expected_path = path.to_string_lossy().replace('\\', "/");
         assert_eq!(point_count, 2);
         assert!(command.contains(&format!("mirv_campath load \"{expected_path}\"")));
         assert!(command.contains("mirv_campath enabled 1"));
         assert!(command.ends_with(DIRECTOR_KEYFRAME_DIRTY_MARKER));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn exact_xml_collisions_do_not_confuse_nearby_times_or_prevent_loading() {
+        let points = ["1", "1.0", "1.000001", "-0.0", "0"].map(|time| {
+            format!(r#"<p t="{time}" x="2" y="3" z="4" rx="0" ry="0" rz="0" fov="90" />"#)
+        }).join("");
+        let xml = format!("<campath><points>{points}</points></campath>");
+        let path = write_test_xml("time-collisions", &xml);
+        let (_, count, repeated) = validated_campath_load_command(&path).unwrap();
+        assert_eq!((count, repeated), (5, 2));
+        assert_eq!(fs::read_to_string(&path).unwrap(), xml);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn fit_path_preserves_clip_and_displays_keys_on_both_sides() {
+        let keys = [-50, 100, 100, 350].map(|tick| ParsedCampathKey { id: 0, tick, selected: false });
+        let span = TimelineRange::fit(50, 250, &keys);
+        assert_eq!(span.position(-50), 0.0);
+        assert_eq!(span.position(350), 1.0);
+        assert_eq!(span.position(50), 0.25);
+        assert_eq!(span.position(250), 0.75);
+        assert_eq!(span.position(100), 0.375);
+        assert_eq!(TimelineRange::fit(50, 250, &[]).position(50), 0.0);
+        assert!(build_keyframe_action(0, -50, "Go to keyframe", "", "", "P", 50).is_err());
+        let (cmd, _) = build_keyframe_action(0, 25, "Go to 1 sec before", "", "", "P", 50).unwrap();
+        assert!(cmd.starts_with("demo_gototick 0 "));
+    }
+
+    #[test]
+    fn restart_and_newer_malformed_tables_supersede_old_prints() {
+        for marker in [DEMO_RELOAD_MARKER, DIRECTOR_KEYFRAME_DIRTY_MARKER, DIRECTOR_KEYFRAME_BEGIN_PREFIX] {
+            let mut tail = TickLogTail::new(PathBuf::new());
+            let mut poll = TelemetryPoll::default();
+            for line in [DIRECTOR_KEYFRAME_BEGIN_PREFIX, HLAE_KEYFRAME_HEADER, "Y n 0 : 41",
+                         "Y n 1 : 41", DIRECTOR_KEYFRAME_END_PREFIX] {
+                tail.consume_line(line, "TICK", &mut poll);
+            }
+            assert_eq!(poll.keyframe_snapshot.as_ref().unwrap().len(), 2);
+            tail.consume_line(marker, "TICK", &mut poll);
+            assert!(poll.keyframe_snapshot.is_none());
+            if marker == DIRECTOR_KEYFRAME_BEGIN_PREFIX {
+                for line in [HLAE_KEYFRAME_HEADER, "Y n 0 : 2147483648", DIRECTOR_KEYFRAME_END_PREFIX] {
+                    tail.consume_line(line, "TICK", &mut poll);
+                }
+                assert!(poll.keyframe_snapshot_invalid && poll.keyframe_snapshot.is_none());
+            }
+        }
     }
 
     #[test]
@@ -2855,6 +3320,86 @@ mod tests {
                 },
             ])
         );
+    }
+
+    #[test]
+    fn keyframe_row_ending_in_separator_cannot_publish_incomplete_table() {
+        let mut tail = TickLogTail::new(PathBuf::new());
+        let mut poll = TelemetryPoll::default();
+        for line in [
+            DIRECTOR_KEYFRAME_BEGIN_PREFIX,
+            "passed? selected? id : tick[offset](approximate!) , demoTime[offset](approximate!)",
+            "11/14/2026 - 19:32:18: ----------------------------------------------------",
+            "11/14/2026 - 19:32:18: Y n 0 : 6013 , 01m30s , 466.084320",
+            "11/14/2026 - 19:32:18: Y n 1 : 6028 , 01m30s , 466.308960",
+            "11/14/2026 - 19:32:18: Y n 2 : ----",
+            DIRECTOR_KEYFRAME_END_PREFIX,
+        ] {
+            tail.consume_line(line, "TF2FRAG_DIRECTOR_TICK", &mut poll);
+        }
+        assert!(poll.keyframe_snapshot.is_none());
+        assert!(poll.keyframe_snapshot_invalid);
+
+        let mut retry = TelemetryPoll::default();
+        for line in [
+            DIRECTOR_KEYFRAME_BEGIN_PREFIX,
+            "passed? selected? id : tick[offset](approximate!) , demoTime[offset](approximate!)",
+            "11/14/2026 - 19:32:18: ----------------------------------------------------",
+            "11/14/2026 - 19:32:18: Y n 0 : 6013 , 01m30s , 466.084320",
+            "11/14/2026 - 19:32:18: Y n 1 : 6028 , 01m30s , 466.308960",
+            "11/14/2026 - 19:32:18: Y n 2 : 6046 , 01m31s , 466.576508",
+            DIRECTOR_KEYFRAME_END_PREFIX,
+        ] {
+            tail.consume_line(line, "TF2FRAG_DIRECTOR_TICK", &mut retry);
+        }
+        assert!(!retry.keyframe_snapshot_invalid);
+        let keys = retry.keyframe_snapshot.unwrap();
+        assert_eq!(
+            keys.iter().map(|key| (key.id, key.tick)).collect::<Vec<_>>(),
+            [(0, 6013), (1, 6028), (2, 6046)]
+        );
+    }
+
+    #[test]
+    fn source_console_joined_tick_and_clock_can_preserve_all_three_keys() {
+        let mut tail = TickLogTail::new(PathBuf::new());
+        let mut poll = TelemetryPoll::default();
+        for line in [
+            "TF2FRAG_DIRECTOR_KEYFRAMES_BEGIN passed? selected? id : tick[offset](approximate!) , demoTime[offset](approximate!)",
+            "11/14/2026 - 19:37:45: Y n 0 : 601301m30s , , 466.084747",
+            "11/14/2026 - 19:37:45: Y n 1 : , 01m30s6028 , , 466.307343",
+            "11/14/2026 - 19:37:45: Y n 2 : 6046 , ----",
+            DIRECTOR_KEYFRAME_END_PREFIX,
+        ] {
+            tail.consume_line(line, "TF2FRAG_DIRECTOR_TICK", &mut poll);
+        }
+        let keys = poll.keyframe_snapshot.unwrap();
+        assert_eq!(
+            keys.iter().map(|key| (key.id, key.tick)).collect::<Vec<_>>(),
+            [(0, 6013), (1, 6028), (2, 6046)]
+        );
+        for malformed in ["01m30s", "601301m60s", "42m07sbad", "601301h01m30s", "7m12s6013"] {
+            assert_eq!(parse_joined_campath_tick(malformed), None, "{malformed}");
+        }
+    }
+
+    #[test]
+    fn keyframe_snapshot_rejects_merged_rows_and_nonconsecutive_ids() {
+        for damaged_row in ["Y n 1 : 6028 , 01m30sY n 2 : , 466.307037", "Y n 2 : 6046"] {
+            let mut tail = TickLogTail::new(PathBuf::new());
+            let mut poll = TelemetryPoll::default();
+            for line in [
+                DIRECTOR_KEYFRAME_BEGIN_PREFIX,
+                HLAE_KEYFRAME_HEADER,
+                "Y n 0 : 6013",
+                damaged_row,
+                DIRECTOR_KEYFRAME_END_PREFIX,
+            ] {
+                tail.consume_line(line, "TF2FRAG_DIRECTOR_TICK", &mut poll);
+            }
+            assert!(poll.keyframe_snapshot.is_none());
+            assert!(poll.keyframe_snapshot_invalid);
+        }
     }
 
     #[test]

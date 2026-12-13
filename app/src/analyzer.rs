@@ -1,7 +1,24 @@
+#[path = "analyzer/arrow_saves.rs"]
+mod arrow_saves;
 #[path = "analyzer/high_velocity.rs"]
 mod high_velocity;
+#[path = "analyzer/medic_saves.rs"]
+mod medic_saves;
+#[path = "analyzer/sequence_review.rs"]
+mod sequence_review;
+pub(crate) use sequence_review::review_export;
+#[path = "analyzer/event_review.rs"]
+mod event_review;
+#[path = "analyzer/uber_saves.rs"]
+mod uber_saves;
+#[path = "analyzer/sticky_traps.rs"]
+mod sticky_traps;
+#[path = "analyzer/weapon_registry.rs"]
+mod weapon_registry;
 
 use crate::{
+    events_txt::{self, DemoImport},
+    item_schema::{load as parse_item_schema, ItemInfo},
     models::{Candidate, DemoContext, TickTagGroup},
     scheduler::RuntimeGovernor,
 };
@@ -9,6 +26,7 @@ use anyhow::{Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
@@ -17,6 +35,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
+use weapon_registry::{canonical_projectile_weapon, projectile_tags};
 
 const TICKS_PER_SECOND: f64 = 66.666_666_7;
 const SEQUENCE_GAP: i64 = 267;
@@ -97,6 +116,8 @@ struct Round {
 #[derive(Clone, Debug, Default)]
 struct Death {
     event_tick: i64,
+    inflictor_ent_index: i64,
+    victim_ent_index: i64,
     demo_tick: i64,
     packet_sequence: i64,
     event_index: i64,
@@ -152,8 +173,51 @@ struct StateScan {
     all_at_death: HashMap<i64, HashMap<i64, Map<String, Value>>>,
     roster_samples: Vec<(i64, HashMap<String, HashMap<String, usize>>)>,
     projectile_tracks: HashMap<i64, Vec<(i64, Map<String, Value>)>>,
-    projectile_removals: HashMap<i64, Vec<i64>>,
-    player_history: HashMap<i64, Vec<(i64, Map<String, Value>)>>,
+    projectile_removals: HashMap<i64, Vec<ProjectileRemoval>>,
+    player_history: HashMap<i64, Vec<(i64, PlayerHistorySample)>>,
+    rocket_explosions: HashMap<i64, Vec<RocketExplosion>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RocketExplosion {
+    packet_sequence: i64,
+    weapon_id: i64,
+    weapon_def_index: i64,
+    contact_entity: i64,
+    position: [f64; 3],
+}
+
+#[derive(Clone, Debug)]
+struct ProjectileRemoval {
+    tick: i64,
+    sample_count: usize,
+}
+
+#[derive(Clone, Debug)]
+struct PlayerHistorySample {
+    alive: bool,
+    on_ground: Option<bool>,
+    shield_charging: bool,
+    height: Option<f64>,
+    vertical_speed: Option<f64>,
+    medic_team: Option<String>,
+    has_kritz: bool,
+}
+
+impl PlayerHistorySample {
+    fn from_state(state: &Map<String, Value>) -> Self {
+        let medic = state.get("class").and_then(Value::as_str).map(canonical_class).as_deref() == Some("medic");
+        Self {
+            alive: player_alive(state),
+            on_ground: state.get("on_ground").and_then(Value::as_bool),
+            shield_charging: state.get("shield_charging").and_then(Value::as_bool) == Some(true),
+            height: vector3(state.get("position")).map(|position| position[2]),
+            vertical_speed: vector3(state.get("velocity")).map(|velocity| velocity[2].abs()),
+            medic_team: medic.then(|| canonical_team_value(state.get("team"))),
+            has_kritz: state.get("medigun").and_then(Value::as_str)
+                .is_some_and(|value| value.to_ascii_lowercase().contains("kritz")),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -170,12 +234,6 @@ struct ObjectiveEvent {
     actor_user_id: i64,
     kind: String,
     data: Value,
-}
-
-#[derive(Clone, Debug)]
-struct ItemInfo {
-    slot: String,
-    log_name: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -195,32 +253,41 @@ pub struct AnalysisProfile {
     pub total_seconds: f64,
 }
 
+#[cfg(test)]
+fn analyze_export(export: &Path, item_schema: Option<&Path>) -> Result<Vec<Candidate>> {
+    analyze_export_with_options(export, item_schema, false)
+}
+
 pub fn analyze_export_with_options(export: &Path, item_schema: Option<&Path>, high_velocity: bool) -> Result<Vec<Candidate>> {
     let workers = std::thread::available_parallelism().map(|value| value.get()).unwrap_or(1);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .thread_name(|index| format!("tf2-analysis-{index}"))
         .build()?;
-    pool.install(|| analyze_export_internal(export, item_schema, workers, high_velocity, None, None))
+    pool.install(|| analyze_export_internal(export, item_schema, None, workers, high_velocity, None, None, &|_| {}))
 }
 
 pub fn analyze_export_in_current_pool(
     export: &Path,
     item_schema: Option<&Path>,
+    selected: (&Path, &DemoImport),
     high_velocity: bool,
     cancelled: &AtomicBool,
     governor: &RuntimeGovernor,
+    progress: &(dyn Fn(f64) + Sync),
 ) -> Result<Vec<Candidate>> {
-    analyze_export_internal(export, item_schema, rayon::current_num_threads().max(1), high_velocity, Some(cancelled), Some(governor))
+    analyze_export_internal(export, item_schema, Some(selected), rayon::current_num_threads().max(1), high_velocity, Some(cancelled), Some(governor), progress)
 }
 
 fn analyze_export_internal(
     export: &Path,
     item_schema: Option<&Path>,
+    selected: Option<(&Path, &DemoImport)>,
     candidate_workers: usize,
     high_velocity: bool,
     cancelled: Option<&AtomicBool>,
     governor: Option<&RuntimeGovernor>,
+    progress: &(dyn Fn(f64) + Sync),
 ) -> Result<Vec<Candidate>> {
     let total_started = Instant::now();
     let mut profile = AnalysisProfile {
@@ -253,7 +320,22 @@ fn analyze_export_internal(
     profile.stage_seconds.insert("early_death_gating".into(), started.elapsed().as_secs_f64());
 
     let started = Instant::now();
-    let scan = scan_state_stream(&export.join("state_samples.ndjson"), &deaths, &rounds, cancelled, governor)?;
+    // Allocate work to the optional extra passes only for eligible SourceTV exports.
+    let mut velocity_scan = high_velocity.then(|| high_velocity::Scanner::new(&manifest, &events, &deaths)).flatten();
+    let state_end = if velocity_scan.is_some() { 0.73 } else { 0.91 };
+    progress(0.02);
+    let medic_scan = medic_saves::Scanner::new(&events, &rounds, &context, &manifest, &map_name, cancelled, governor);
+    let (mut scan, medic_findings) = scan_state_stream(
+        &export.join("state_samples.ndjson"), &deaths, &rounds, medic_scan, velocity_scan.as_mut(), cancelled, governor,
+        &|part| progress(0.02 + part * (state_end - 0.02)),
+    )?;
+    progress(state_end);
+    let explosions_path = export.join("rocket_explosions.ndjson");
+    if explosions_path.exists() {
+        for explosion in read_ndjson::<RocketExplosion>(&explosions_path, cancelled, governor)? {
+            scan.rocket_explosions.entry(explosion.packet_sequence).or_default().push(explosion);
+        }
+    }
     check_runtime(cancelled, governor)?;
     attach_state(&mut deaths, &scan, cancelled, governor)?;
     attach_event_evidence(&events, &mut deaths, &scan, cancelled, governor)?;
@@ -261,11 +343,14 @@ fn analyze_export_internal(
 
     if high_velocity {
         let started = Instant::now();
-        high_velocity::attach(export, &manifest, &events, &mut deaths, cancelled, governor)?;
+        if let Some(scanner) = velocity_scan {
+            scanner.finish(export, &mut deaths, cancelled, governor, progress)?;
+        }
         profile.stage_seconds.insert("high_velocity".into(), started.elapsed().as_secs_f64());
     }
 
     let started = Instant::now();
+    progress(0.95);
     let mode = classify_mode(&header, &manifest, &events, &scan.roster_samples);
     context.mode = mode.0;
     context.mode_label = mode.1;
@@ -283,7 +368,19 @@ fn analyze_export_internal(
     )?;
     profile.candidate_group_jobs = group_jobs;
     profile.candidate_workers_used = workers_used;
-    append_bookmarks(export, &source_demo, &context, &mut candidates)?;
+    let mut standalone_import = DemoImport::default();
+    let bookmark_source = if let Some((path, import)) = selected {
+        (path, import)
+    } else {
+        let path = Path::new(&source_demo);
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dem")) && path.is_file() {
+            standalone_import = events_txt::collect(&[path.to_owned()]).pop().unwrap_or_default();
+        }
+        (path, &standalone_import)
+    };
+    let text_import = append_bookmarks(
+        export, &source_demo, bookmark_source, header["ticks"].as_i64(), &context, &mut candidates,
+    );
     // Keep low-scoring single kills available long enough for a nearby
     // bookmark to inherit their player/class/weapon/state identifiers. Normal
     // low-scoring singles are removed only after bookmark candidates exist.
@@ -291,11 +388,17 @@ fn analyze_export_internal(
         candidate.bookmark_tick.is_some() || candidate.kill_count() != 1 || candidate.overall_score >= 25.0
             || candidate.tags.iter().any(|tag| tag == high_velocity::TAG)
     });
+    medic_findings.append_candidates(&context, &source_demo, &map_name, &mut candidates);
     candidates.sort_by(|left, right| right.overall_score.total_cmp(&left.overall_score).then(left.clip_start_tick.cmp(&right.clip_start_tick)));
     profile.stage_seconds.insert("candidate_grouping_and_scoring".into(), started.elapsed().as_secs_f64());
 
     let started = Instant::now();
-    write_candidates(export, &candidates, &context, &source_demo, &map_name, item_schema)?;
+    progress(0.98);
+    sticky_traps::annotate(export, &manifest, &events, &mut candidates, cancelled, governor)?;
+    profile.stage_seconds.insert("sticky_trap_tags".into(), started.elapsed().as_secs_f64());
+
+    let started = Instant::now();
+    write_candidates(export, &candidates, &context, &source_demo, &map_name, item_schema, text_import)?;
     profile.stage_seconds.insert("write_outputs".into(), started.elapsed().as_secs_f64());
     profile.total_seconds = total_started.elapsed().as_secs_f64();
     fs::write(export.join("analysis_profile.json"), serde_json::to_vec_pretty(&profile)?)?;
@@ -560,12 +663,21 @@ fn normalized_deaths(events: &[EventRecord], rounds: &[Round], context: &DemoCon
         last_death_by_victim.insert(victim, tick);
         let weapon_def_index = event.int(&["weapon_def_index", "weapon_defindex", "defindex"]);
         let item = items.get(&weapon_def_index);
-        let mut weapon = event.text(&["weapon", "weapon_logclassname"]).to_ascii_lowercase();
-        if weapon.is_empty() { weapon = item.map(|item| item.log_name.clone()).unwrap_or_default(); }
+        let weapon = ["weapon", "weapon_logclassname", "weapon_log_class_name"]
+            .iter()
+            .find_map(|name| text_value(event.event.get(*name)).filter(|value| !value.trim().is_empty()))
+            .map(|value| value.to_ascii_lowercase())
+            .or_else(|| item.map(|item| item.log_name.clone()))
+            .unwrap_or_default();
         let mut weapon_slot = event.text(&["weapon_slot"]).to_lowercase();
-        if weapon_slot.is_empty() { weapon_slot = item.map(|item| item.slot.clone()).unwrap_or_default(); }
+        // Environmental deaths can still carry an inventory definition index.
+        if weapon_slot.is_empty() && weapon != "world" {
+            weapon_slot = item.map(|item| item.slot.clone()).unwrap_or_default();
+        }
         deaths.push(Death {
             event_tick: tick,
+            inflictor_ent_index: event.int(&["inflictor_ent_index"]).max(0),
+            victim_ent_index: event.int(&["victim_ent_index"]),
             demo_tick: if event.demo_tick > 0 { event.demo_tick } else { event.tick },
             packet_sequence: event.packet_sequence,
             event_index: event.event_index_in_packet,
@@ -591,15 +703,35 @@ fn normalized_deaths(events: &[EventRecord], rounds: &[Round], context: &DemoCon
     deaths
 }
 
+/// Report how much of the current NDJSON pass has been consumed. Each pass
+/// has its own byte denominator, including legacy and partial exports.
+fn progress_lines(file: File, progress: &dyn Fn(f64)) -> impl Iterator<Item = std::io::Result<String>> + '_ {
+    let length = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut consumed = 0u64;
+    let mut last = Instant::now();
+    BufReader::with_capacity(256 * 1024, file).lines().inspect(move |result| {
+        if let Ok(line) = result {
+            consumed += line.len() as u64 + 1;
+            if length > 0 && last.elapsed().as_millis() >= 200 {
+                progress((consumed as f64 / length as f64).min(1.0));
+                last = Instant::now();
+            }
+        }
+    })
+}
+
 fn scan_state_stream(
     path: &Path,
     deaths: &[Death],
     rounds: &[Round],
+    mut medic_scan: Option<medic_saves::Scanner<'_>>,
+    mut velocity_scan: Option<&mut high_velocity::Scanner<'_>>,
     cancelled: Option<&AtomicBool>,
     governor: Option<&RuntimeGovernor>,
-) -> Result<StateScan> {
+    progress: &dyn Fn(f64),
+) -> Result<(StateScan, medic_saves::Findings)> {
     if !path.is_file() {
-        return Ok(StateScan::default());
+        return Ok((StateScan::default(), medic_saves::Findings::default()));
     }
     let mut roster_ticks = BTreeSet::new();
     for round in rounds {
@@ -609,10 +741,13 @@ fn scan_state_stream(
             tick += (TICKS_PER_SECOND * 30.0) as i64;
         }
     }
-    let source = BufReader::new(File::open(path)?);
+    let source = File::open(path)?;
     let mut current: HashMap<i64, Map<String, Value>> = HashMap::new();
     let mut entity_users: HashMap<i64, i64> = HashMap::new();
     let mut current_projectiles: HashMap<i64, Map<String, Value>> = HashMap::new();
+    // Removed users can reappear. Preserve the previous history key without
+    // carrying stale attributes into the newly observed state.
+    let mut removed_history = HashMap::new();
     let mut result = StateScan::default();
     let mut pending_rosters = roster_ticks.into_iter().peekable();
     let mut death_users = BTreeMap::<i64, BTreeSet<i64>>::new();
@@ -621,7 +756,7 @@ fn scan_state_stream(
     }
     let death_ticks = death_users.keys().copied().collect::<Vec<_>>();
     let mut death_index = 0usize;
-    let mut lines = source.lines();
+    let mut lines = progress_lines(source, progress);
     loop {
         check_runtime(cancelled, governor)?;
         let mut batch = Vec::with_capacity(1024);
@@ -636,7 +771,13 @@ fn scan_state_stream(
             continue;
         }
         let records = batch.par_iter().map(|line| serde_json::from_str::<Value>(line)).collect::<serde_json::Result<Vec<_>>>()?;
-        for record in records {
+        for mut record in records {
+            if let Some(scanner) = velocity_scan.as_mut() {
+                scanner.state(&record);
+            }
+            if let Some(medic_scan) = medic_scan.as_mut() {
+                medic_scan.state(&record)?;
+            }
             let tick = record.get("server_tick").and_then(Value::as_i64).or_else(|| record.get("demo_tick").and_then(Value::as_i64)).unwrap_or_default();
             // State deltas describe the packet after it was applied. Capture
             // each frag from the state immediately before its event tick so a
@@ -646,7 +787,7 @@ fn scan_state_stream(
                 capture_death_snapshot(target, death_users.get(&target), &current, &mut result);
                 death_index += 1;
             }
-            if let Some(players) = record.get("players").and_then(Value::as_array) {
+            if let Some(players) = record.get_mut("players").and_then(Value::as_array_mut) {
                 for player in players {
                     let user = player.get("user_id").and_then(Value::as_i64).unwrap_or_default();
                     if user <= 0 {
@@ -656,32 +797,40 @@ fn scan_state_stream(
                         entity_users.insert(entity, user);
                     }
                     let state = current.entry(user).or_default();
-                    if let Some(update) = player.as_object() {
-                        for (key, value) in update {
-                            state.insert(key.clone(), value.clone());
-                        }
+                    // Compare the same history fields as before, then move the
+                    // decoded update. Older streams may contain partial deltas.
+                    let Some(update) = player.as_object_mut() else { continue };
+                    let changed = if state.is_empty() {
+                        removed_history.remove(&user).as_ref() != Some(&compact_player_state(update))
+                    } else { PLAYER_FIELDS.iter().any(|key|
+                        update.get(*key).is_some_and(|value| state.get(*key) != Some(value))) };
+                    if update.len() >= state.len() && state.keys().all(|key| update.contains_key(key)) {
+                        std::mem::swap(state, update);
+                    } else {
+                        state.append(update);
                     }
-                    let compact = compact_player_state(state);
-                    let history = result.player_history.entry(user).or_default();
-                    if history.last().is_none_or(|(_, previous)| previous != &compact) {
-                        history.push((tick, compact));
+                    if changed {
+                        let sample = PlayerHistorySample::from_state(state);
+                        result.player_history.entry(user).or_default().push((tick, sample));
                     }
                 }
             }
             if let Some(removed) = record.get("removed_players").and_then(Value::as_array) {
                 for entity in removed.iter().filter_map(Value::as_i64) {
                     if let Some(user) = entity_users.remove(&entity) {
-                        current.remove(&user);
+                        if let Some(state) = current.remove(&user) {
+                            removed_history.insert(user, compact_player_state(&state));
+                        }
                     }
                 }
             }
-            if let Some(projectiles) = record.get("projectiles").and_then(Value::as_array) {
+            if let Some(projectiles) = record.get_mut("projectiles").and_then(Value::as_array_mut) {
                 for projectile in projectiles {
                     let entity = int_value(projectile.get("entity_id")).unwrap_or_default();
                     if entity <= 0 { continue; }
                     let state = current_projectiles.entry(entity).or_default();
-                    if let Some(update) = projectile.as_object() {
-                        for (key, value) in update { state.insert(key.clone(), value.clone()); }
+                    if let Some(update) = projectile.as_object_mut() {
+                        state.append(update);
                     }
                     state.insert("state_tick".into(), json!(tick));
                     result.projectile_tracks.entry(entity).or_default().push((tick, compact_projectile_state(state)));
@@ -690,7 +839,8 @@ fn scan_state_stream(
             if let Some(removed) = record.get("removed_projectiles").and_then(Value::as_array) {
                 for entity in removed.iter().filter_map(Value::as_i64) {
                     current_projectiles.remove(&entity);
-                    result.projectile_removals.entry(entity).or_default().push(tick);
+                    let sample_count = result.projectile_tracks.get(&entity).map_or(0, Vec::len);
+                    result.projectile_removals.entry(entity).or_default().push(ProjectileRemoval { tick, sample_count });
                 }
             }
             while pending_rosters.peek().is_some_and(|target| *target <= tick) {
@@ -713,7 +863,11 @@ fn scan_state_stream(
         capture_death_snapshot(target, death_users.get(&target), &current, &mut result);
         death_index += 1;
     }
-    Ok(result)
+    let findings = match medic_scan {
+        Some(scan) => scan.finish()?,
+        None => medic_saves::Findings::default(),
+    };
+    Ok((result, findings))
 }
 
 fn capture_death_snapshot(
@@ -730,12 +884,13 @@ fn capture_death_snapshot(
     result.all_at_death.insert(tick, all);
 }
 
+const PLAYER_FIELDS: &[&str] = &[
+    "team", "class", "health", "life_state", "medic_charge", "shield_charging", "medigun",
+    "position", "velocity", "on_ground", "blast_jumping",
+];
+
 fn compact_player_state(state: &Map<String, Value>) -> Map<String, Value> {
-    const KEYS: &[&str] = &[
-        "team", "class", "health", "life_state", "medic_charge", "shield_charging", "medigun",
-        "position", "velocity", "on_ground", "blast_jumping",
-    ];
-    KEYS.iter().filter_map(|key| state.get(*key).cloned().map(|value| ((*key).into(), value))).collect()
+    PLAYER_FIELDS.iter().filter_map(|key| state.get(*key).cloned().map(|value| ((*key).into(), value))).collect()
 }
 
 fn compact_projectile_state(state: &Map<String, Value>) -> Map<String, Value> {
@@ -743,22 +898,23 @@ fn compact_projectile_state(state: &Map<String, Value>) -> Map<String, Value> {
     KEYS.iter().filter_map(|key| state.get(*key).cloned().map(|value| ((*key).into(), value))).collect()
 }
 
-fn player_state_before(scan: &StateScan, user: i64, tick: i64) -> Option<&Map<String, Value>> {
+fn player_state_before(scan: &StateScan, user: i64, tick: i64) -> Option<&PlayerHistorySample> {
     scan.player_history.get(&user)?.iter().rev().find(|(sample_tick, _)| *sample_tick < tick).map(|(_, state)| state)
 }
 
-fn last_player_flag_tick(scan: &StateScan, user: i64, tick: i64, key: &str, window_ticks: i64) -> Option<i64> {
+fn last_shield_charge_tick(scan: &StateScan, user: i64, tick: i64, window_ticks: i64) -> Option<i64> {
     scan.player_history.get(&user)?.iter().rev().find_map(|(sample_tick, state)| {
         (*sample_tick <= tick && *sample_tick >= tick - window_ticks
-            && state.get(key).and_then(Value::as_bool).unwrap_or(false)).then_some(*sample_tick)
+            && state.shield_charging).then_some(*sample_tick)
     })
 }
 
 /// Airshots require a recent, observed grounded-to-airborne transition followed
 /// by sustained vertical motion. Absolute Z height is deliberately irrelevant:
 /// standing or walking on a high ledge is not an airshot. `impact_guard_ticks`
-/// moves the evidence cutoff earlier than the reported hurt tick so projectile
-/// knockback (especially the Loose Cannon collision) cannot certify itself.
+/// moves the airborne evidence cutoff earlier than the reported hurt tick so
+/// projectile knockback (especially the Loose Cannon collision) cannot certify
+/// itself. A landing can invalidate an earlier jump until the impact tick.
 fn player_airborne_before_impact(
     scan: &StateScan,
     user: i64,
@@ -768,12 +924,12 @@ fn player_airborne_before_impact(
     let Some(history) = scan.player_history.get(&user) else { return false };
     let evidence_tick = impact_tick.saturating_sub(impact_guard_ticks.max(0));
     let grounded_tick = history.iter().rev().find_map(|(tick, state)| {
-        (*tick < evidence_tick
+        (*tick < impact_tick
             && *tick >= evidence_tick - AIRSHOT_GROUNDED_LOOKBACK_TICKS
-            && state.get("on_ground").and_then(Value::as_bool) == Some(true))
+            && state.on_ground == Some(true))
             .then_some(*tick)
     });
-    let Some(grounded_tick) = grounded_tick else { return false };
+    let Some(grounded_tick) = grounded_tick.filter(|tick| *tick < evidence_tick) else { return false };
     let samples = history
         .iter()
         .filter(|(tick, _)| {
@@ -783,7 +939,7 @@ fn player_airborne_before_impact(
         })
         .collect::<Vec<_>>();
     let Some((latest_tick, latest)) = samples.last() else { return false };
-    if latest.get("on_ground").and_then(Value::as_bool) == Some(true) {
+    if latest.on_ground == Some(true) {
         return false;
     }
     if *latest_tick - grounded_tick < AIRSHOT_MIN_AIRBORNE_TICKS {
@@ -791,17 +947,17 @@ fn player_airborne_before_impact(
     }
     let airborne_samples = samples
         .iter()
-        .filter(|(_, state)| state.get("on_ground").and_then(Value::as_bool) == Some(false))
+        .filter(|(_, state)| state.on_ground == Some(false))
         .count();
     if airborne_samples < 3 {
         return false;
     }
     let vertical_speed = samples.iter()
-        .filter_map(|(_, state)| vector3(state.get("velocity")).map(|velocity| velocity[2].abs()))
+        .filter_map(|(_, state)| state.vertical_speed)
         .fold(0.0, f64::max);
     let vertical_displacement = samples
         .iter()
-        .filter_map(|(_, state)| vector3(state.get("position")).map(|position| position[2]))
+        .filter_map(|(_, state)| state.height)
         .fold(None::<(f64, f64)>, |range, z| {
             Some(match range {
                 Some((minimum, maximum)) => (minimum.min(z), maximum.max(z)),
@@ -876,7 +1032,7 @@ fn attach_state(
 
 fn next_alive_tick(scan: &StateScan, user: i64, tick: i64) -> Option<i64> {
     scan.player_history.get(&user)?.iter().find_map(|(state_tick, state)| {
-        (*state_tick > tick && player_alive(state)).then_some(*state_tick)
+        (*state_tick > tick && state.alive).then_some(*state_tick)
     })
 }
 
@@ -943,7 +1099,7 @@ fn matching_projectile(death: &Death, scan: &StateScan) -> Option<Value> {
     let weapon = death.weapon.to_ascii_lowercase();
     let mut best: Option<(f64, Value)> = None;
     for (entity, track) in &scan.projectile_tracks {
-        let Some((state_tick, state)) = track.iter().min_by_key(|(tick, _)| (tick - death.event_tick).abs()) else { continue };
+        let Some((sample_index, (state_tick, state))) = track.iter().enumerate().min_by_key(|(_, (tick, _))| (tick - death.event_tick).abs()) else { continue };
         if (state_tick - death.event_tick).abs() > 6 { continue; }
         if !handles.contains(&int_value(state.get("launcher_handle")).unwrap_or_default()) { continue; }
         let projectile_type = state.get("projectile_type").and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase();
@@ -951,13 +1107,31 @@ fn matching_projectile(death: &Death, scan: &StateScan) -> Option<Value> {
         let position = vector3(state.get("position"))?;
         let distance = ((position[0]-victim[0]).powi(2)+(position[1]-victim[1]).powi(2)+(position[2]-victim[2]).powi(2)).sqrt();
         if distance > 220.0 { continue; }
-        let usable = track.iter().filter(|(tick, _)| *tick <= death.event_tick + 5).collect::<Vec<_>>();
-        let launch_tick = usable.first().map(|(tick, _)| *tick).unwrap_or(*state_tick);
-        let impact_tick = scan.projectile_removals.get(entity).and_then(|ticks| ticks.iter().copied().filter(|tick| *tick >= launch_tick).min()).unwrap_or(death.event_tick);
+        // A slot can be removed and reused in separate packets at the same tick.
+        let removals = scan.projectile_removals.get(entity).map(Vec::as_slice).unwrap_or_default();
+        let split = removals.partition_point(|removal| removal.sample_count <= sample_index);
+        let (prior_removals, later_removals) = removals.split_at(split);
+        let start = prior_removals.last().map_or(0, |removal| removal.sample_count);
+        let end = later_removals.first();
+        let mut usable = track[start..end.map_or(track.len(), |removal| removal.sample_count)]
+            .iter()
+            .filter(|(tick, _)| *tick <= death.event_tick + 5)
+            .peekable();
+        let launch_tick = usable.peek().map_or(*state_tick, |(tick, _)| *tick);
+        // The lethal event can identify impact before the removal is recorded.
+        let impact_tick = if death.inflictor_ent_index > 0
+            && *entity == death.inflictor_ent_index
+            && track[start].0 < death.event_tick
+            && end.is_none_or(|removal| removal.tick >= death.event_tick)
+        {
+            death.event_tick
+        } else {
+            end.map_or(death.event_tick, |removal| removal.tick)
+        };
         let mut path_distance = 0.0;
         let mut previous: Option<[f64; 3]> = None;
         let mut vertical_range = (f64::MAX, f64::MIN);
-        for (_, sample) in &usable {
+        for (_, sample) in usable {
             if let Some(current) = vector3(sample.get("position")) {
                 vertical_range.0 = vertical_range.0.min(current[2]);
                 vertical_range.1 = vertical_range.1.max(current[2]);
@@ -966,21 +1140,35 @@ fn matching_projectile(death: &Death, scan: &StateScan) -> Option<Value> {
             }
         }
         let in_flight = projectile_type != "pipe" || path_distance >= 2.0 || vertical_range.1 - vertical_range.0 >= 6.0;
-        let evidence = json!({
+        let mut evidence = json!({
             "entity_id":entity, "projectile_type":projectile_type, "launcher_handle":state.get("launcher_handle"),
             "distance_to_victim":(distance*100.0).round()/100.0, "impact_proximity":if distance <= 64.0 {"direct"} else {"splash"},
             "launch_tick":launch_tick, "impact_tick":impact_tick, "flight_seconds":((impact_tick-launch_tick).max(0) as f64/TICKS_PER_SECOND*1000.0).round()/1000.0,
             "tracked_path_distance":(path_distance*100.0).round()/100.0, "airshot_eligible":in_flight,
         });
+        if projectile_type.contains("rocket") && *entity == death.inflictor_ent_index {
+            if let Some(contact) = rocket_contact(death, scan, position) {
+                evidence["impact_contact_entity"] = json!(contact);
+                evidence["impact_proximity"] = json!(if contact == death.victim_ent_index { "direct" } else { "splash" });
+            }
+        }
         if best.as_ref().is_none_or(|(prior, _)| distance < *prior) { best = Some((distance, evidence)); }
     }
     best.map(|(_, value)| value)
 }
 
-/// Classify reskin log names without changing the original weapon in exports.
-/// The Original reports `quake_rl`, but uses the stock rocket-launcher rules.
-fn canonical_projectile_weapon(weapon: &str) -> &str {
-    if weapon.eq_ignore_ascii_case("quake_rl") { "rocketlauncher" } else { weapon }
+fn rocket_contact(death: &Death, scan: &StateScan, position: [f64; 3]) -> Option<i64> {
+    // Entity 0 is world geometry. 2047 is an invalid explosion handle.
+    if death.weapon_id <= 0 || death.weapon_def_index <= 0 || !(1..2047).contains(&death.victim_ent_index) {
+        return None;
+    }
+    let mut compatible = scan.rocket_explosions.get(&death.packet_sequence)?.iter().filter(|explosion| {
+        explosion.weapon_id == death.weapon_id
+            && explosion.weapon_def_index == death.weapon_def_index
+            && explosion.position.iter().zip(position).map(|(a, b)| (a - b).powi(2)).sum::<f64>() <= 64.0_f64.powi(2)
+    });
+    let contact = compatible.next()?.contact_entity;
+    (compatible.next().is_none() && (0..2047).contains(&contact)).then_some(contact)
 }
 
 fn projectile_matches_weapon(projectile: &str, weapon: &str) -> bool {
@@ -1025,9 +1213,7 @@ fn attach_event_evidence(
         death.state.confirmed_kritzkrieg_boost = attacker_boosted && deploys.iter().any(|(tick, medic, target)| {
             *target == death.attacker && *tick <= death.event_tick && death.event_tick - *tick <= KRITZKRIEG_DURATION_TICKS
                 && player_state_before(scan, *medic, *tick).is_some_and(|state| {
-                    state.get("class").and_then(Value::as_str).map(canonical_class).as_deref() == Some("medic")
-                        && canonical_team_value(state.get("team")) == death.attacker_team
-                        && state.get("medigun").and_then(Value::as_str).is_some_and(|value| value.to_ascii_lowercase().contains("kritz"))
+                    state.medic_team.as_ref() == Some(&death.attacker_team) && state.has_kritz
                 })
         });
         if death.weapon.contains("loose_cannon") {
@@ -1062,13 +1248,15 @@ fn attach_event_evidence(
                     AIRSHOT_STANDARD_IMPACT_GUARD_TICKS,
                 );
         }
-        death.state.attacker_recent_shield_charge_tick = last_player_flag_tick(scan, death.attacker, death.event_tick, "shield_charging", CHARGE_MELEE_FOLLOWUP_TICKS);
+        death.state.attacker_recent_shield_charge_tick = last_shield_charge_tick(scan, death.attacker, death.event_tick, CHARGE_MELEE_FOLLOWUP_TICKS);
         if let Some(players) = scan.all_at_death.get(&death.event_tick) {
             for (tick, medic, target) in &deploys {
                 if *tick < death.event_tick || *tick > death.event_tick + MEDIC_FORCE_FOLLOWUP_TICKS { continue; }
-                let Some(medic_state) = player_state_before(scan, *medic, *tick).or_else(|| players.get(medic)) else { continue };
-                if canonical_team_value(medic_state.get("team")) == death.victim_team
-                    && medic_state.get("class").and_then(Value::as_str).map(canonical_class).as_deref() == Some("medic")
+                let medic_team = match player_state_before(scan, *medic, *tick) {
+                    Some(sample) => sample.medic_team.clone(),
+                    None => players.get(medic).and_then(|state| PlayerHistorySample::from_state(state).medic_team),
+                };
+                if medic_team.as_ref() == Some(&death.victim_team)
                     && hurts.iter().any(|(hurt_tick, attacker, victim, _, _)| *attacker == death.attacker && (*victim == *medic || *victim == *target)
                         && *hurt_tick <= *tick && *tick - *hurt_tick <= MEDIC_FORCE_PRESSURE_TICKS) {
                     death.state.enemy_medic_force_followups.push(json!({"event_tick":tick,"medic_user_id":medic,"target_user_id":target,"seconds_after_kill":(*tick-death.event_tick) as f64/TICKS_PER_SECOND,"direct_candidate_pressure":true}));
@@ -1195,44 +1383,6 @@ fn normalized_objectives(events: &[EventRecord], rounds: &[Round]) -> Vec<Object
         objectives.push(ObjectiveEvent { tick, team, actor_user_id: actor, kind: kind.into(), data: Value::Object(event.event.clone()) });
     }
     objectives
-}
-
-fn parse_item_schema(path: &Path) -> Result<HashMap<i64, ItemInfo>> {
-    let text = fs::read_to_string(path).with_context(|| format!("could not read item schema {}", path.display()))?;
-    let mut result = HashMap::new();
-    let mut current: Option<i64> = None;
-    let mut depth = 0i32;
-    let mut slot = String::new();
-    let mut log_name = String::new();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if current.is_none() {
-            if let Some(value) = quoted_values(line).first().and_then(|value| value.parse::<i64>().ok()) {
-                current = Some(value); slot.clear(); log_name.clear(); depth = 0;
-            }
-        }
-        if current.is_some() {
-            depth += line.matches('{').count() as i32;
-            let values = quoted_values(line);
-            if values.len() >= 2 {
-                match values[0].as_str() {
-                    "item_slot" => slot = values[1].to_ascii_lowercase(),
-                    "item_logname" | "name" if log_name.is_empty() => log_name = values[1].trim_start_matches('#').to_ascii_lowercase(),
-                    _ => {}
-                }
-            }
-            depth -= line.matches('}').count() as i32;
-            if depth <= 0 && line.contains('}') {
-                let index = current.take().unwrap();
-                result.insert(index, ItemInfo { slot: slot.clone(), log_name: log_name.clone() });
-            }
-        }
-    }
-    Ok(result)
-}
-
-fn quoted_values(line: &str) -> Vec<String> {
-    line.split('"').enumerate().filter_map(|(index, value)| (index % 2 == 1).then(|| value.to_owned())).collect()
 }
 
 fn build_candidates(
@@ -1385,11 +1535,7 @@ fn kill_tags(kill: &Death) -> BTreeSet<String> {
     let mut tags = BTreeSet::new();
     if kill.state.high_velocity.is_some() { tags.insert(high_velocity::TAG.into()); }
     let weapon = canonical_projectile_weapon(&kill.weapon).to_ascii_lowercase();
-    if matches!(weapon.as_str(), "rocketlauncher" | "directhit" | "blackbox" | "liberty_launcher" | "airstrike" | "grenadelauncher" | "loch_n_load" | "iron_bomber" | "stickybomb_launcher" | "quickiebomb_launcher" | "flaregun" | "detonator" | "scorch_shot" | "compound_bow" | "crusaders_crossbow" | "syringegun_medic" | "rescue_ranger" | "righteous_bison" | "loose_cannon" | "loose_cannon_impact" | "loose_cannon_explosion") {
-        tags.insert("projectile_kill".into());
-    }
-    if matches!(weapon.as_str(), "grenadelauncher" | "loch_n_load" | "iron_bomber") { tags.insert("pipe".into()); }
-    if matches!(weapon.as_str(), "rocketlauncher" | "directhit" | "blackbox" | "liberty_launcher" | "airstrike") { tags.insert("rocket".into()); }
+    tags.extend(projectile_tags(&weapon).iter().map(|&tag| tag.to_owned()));
     if matches!(weapon.as_str(), "compound_bow" | "huntsman") { tags.insert("huntsman".into()); }
     if matches!(weapon.as_str(), "crusaders_crossbow" | "crossbow") { tags.insert("crossbow".into()); }
     if let Some(tag) = match weapon.as_str() {
@@ -1480,11 +1626,7 @@ fn score_group(group: &[Death], round: &Round, buildings: &[BuildingEvent], obje
     let mut demoman_kills = 0usize;
     for kill in group {
         let weapon = canonical_projectile_weapon(&kill.weapon).to_lowercase();
-        if matches!(weapon.as_str(), "rocketlauncher" | "directhit" | "blackbox" | "liberty_launcher" | "airstrike" | "grenadelauncher" | "loch_n_load" | "iron_bomber" | "stickybomb_launcher" | "quickiebomb_launcher" | "flaregun" | "detonator" | "scorch_shot" | "compound_bow" | "crusaders_crossbow" | "syringegun_medic" | "rescue_ranger" | "righteous_bison" | "loose_cannon" | "loose_cannon_impact" | "loose_cannon_explosion") {
-            tags.insert("projectile_kill".into());
-        }
-        if matches!(weapon.as_str(), "grenadelauncher" | "loch_n_load" | "iron_bomber") { tags.insert("pipe".into()); }
-        if matches!(weapon.as_str(), "rocketlauncher" | "directhit" | "blackbox" | "liberty_launcher" | "airstrike") { tags.insert("rocket".into()); }
+        tags.extend(projectile_tags(&weapon).iter().map(|&tag| tag.to_owned()));
         if matches!(weapon.as_str(), "compound_bow" | "huntsman") { tags.insert("huntsman".into()); }
         if matches!(weapon.as_str(), "crusaders_crossbow" | "crossbow") { tags.insert("crossbow".into()); }
         if let Some(tag) = match weapon.as_str() {
@@ -1822,10 +1964,16 @@ fn bookmark_entries(value: &Value) -> Vec<(i64, String)> {
     entries
 }
 
-fn append_bookmarks(export: &Path, source_demo: &str, context: &DemoContext, candidates: &mut Vec<Candidate>) -> Result<()> {
+fn append_bookmarks(
+    export: &Path,
+    source_demo: &str,
+    (demo, text_import): (&Path, &DemoImport),
+    demo_ticks: Option<i64>,
+    context: &DemoContext,
+    candidates: &mut Vec<Candidate>,
+) -> Option<Value> {
     let mut paths = BTreeSet::from([export.join("bookmarks.json")]);
-    if !source_demo.is_empty() {
-        let demo = PathBuf::from(source_demo);
+    if !demo.as_os_str().is_empty() {
         paths.insert(demo.with_extension("json"));
         paths.insert(PathBuf::from(format!("{}.json", demo.display())));
     }
@@ -1844,7 +1992,31 @@ fn append_bookmarks(export: &Path, source_demo: &str, context: &DemoContext, can
     }
     bookmarks.sort_by_key(|(tick, _)| *tick);
 
-    for (index, (tick, comment)) in bookmarks.into_iter().enumerate() {
+    // Allocate existing bookmark IDs before merging text rows so an earlier
+    // imported mark cannot renumber a previously recorded standalone clip.
+    let mut bookmarks: Vec<_> = bookmarks.into_iter().enumerate()
+        .map(|(index, (tick, comment))| (tick, comment, format!("bookmark-{tick}-{index}")))
+        .collect();
+    let mut imported = 0;
+    let mut duplicates = 0;
+    let mut outside_demo = 0;
+    for (tick, comment) in &text_import.bookmarks {
+        if demo_ticks.is_some_and(|end| end > 0 && *tick > end) {
+            outside_demo += 1;
+            continue;
+        }
+        let key = comment.trim().to_ascii_lowercase();
+        if !seen.insert((*tick, key.clone())) {
+            duplicates += 1;
+            continue;
+        }
+        let digest = Sha256::digest(key.as_bytes());
+        bookmarks.push((*tick, comment.clone(), format!("bookmark-text-{tick}-{digest:x}")));
+        imported += 1;
+    }
+    bookmarks.sort_by_key(|(tick, _, _)| *tick);
+
+    for (tick, comment, candidate_id) in bookmarks {
         let linked_index = candidates
             .iter()
             .enumerate()
@@ -1874,7 +2046,7 @@ fn append_bookmarks(export: &Path, source_demo: &str, context: &DemoContext, can
         }
 
         let mut candidate = Candidate {
-            candidate_id: format!("bookmark-{tick}-{index}"),
+            candidate_id,
             source_demo: source_demo.into(),
             attacker_class: "bookmark".into(),
             clip_start_tick: (tick - PRE_ROLL).max(0),
@@ -1887,7 +2059,14 @@ fn append_bookmarks(export: &Path, source_demo: &str, context: &DemoContext, can
         add_bookmark_to_candidate(&mut candidate, tick, comment);
         candidates.push(candidate);
     }
-    Ok(())
+    (!text_import.sources.is_empty()).then(|| json!({
+        "format_version":1,
+        "selected_demo":demo.to_string_lossy(),
+        "imported":imported,
+        "duplicates":duplicates,
+        "out_of_range":outside_demo,
+        "sources":text_import.sources,
+    }))
 }
 
 fn add_bookmark_to_candidate(candidate: &mut Candidate, tick: i64, comment: String) {
@@ -1922,7 +2101,7 @@ fn add_bookmark_to_candidate(candidate: &mut Candidate, tick: i64, comment: Stri
     candidate.primary_tag = candidate.inferred_primary_tag();
 }
 
-fn write_candidates(export: &Path, candidates: &[Candidate], context: &DemoContext, source_demo: &str, map_name: &str, item_schema: Option<&Path>) -> Result<()> {
+fn write_candidates(export: &Path, candidates: &[Candidate], context: &DemoContext, source_demo: &str, map_name: &str, item_schema: Option<&Path>, events_txt_import: Option<Value>) -> Result<()> {
     let output = File::create(export.join("frag_candidates.ndjson"))?;
     let mut output = BufWriter::new(output);
     for candidate in candidates {
@@ -1930,7 +2109,7 @@ fn write_candidates(export: &Path, candidates: &[Candidate], context: &DemoConte
         output.write_all(b"\n")?;
     }
     output.flush()?;
-    let summary = json!({
+    let mut summary = json!({
         "format":"tf2-frag-candidates-rust",
         "format_version":3,
         "source_demo":source_demo,
@@ -1939,6 +2118,9 @@ fn write_candidates(export: &Path, candidates: &[Candidate], context: &DemoConte
         "demo_context":context,
         "item_schema":item_schema.map(|path| path.display().to_string()),
     });
+    if let Some(report) = events_txt_import {
+        summary["events_txt_import"] = report;
+    }
     fs::write(export.join("frag_summary.json"), serde_json::to_vec_pretty(&summary)?)?;
     Ok(())
 }
@@ -1974,13 +2156,78 @@ fn text_value(value: Option<&Value>) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn movement_state(on_ground: bool, z: f64, velocity_z: f64) -> Map<String, Value> {
-        Map::from_iter([
+    #[test]
+    fn weapon_attribution_uses_nonempty_event_fields_before_item_metadata() {
+        let rounds = build_rounds(&[
+            EventRecord { tick: 1, event_type: "teamplay_round_start".into(), ..EventRecord::default() },
+            EventRecord { tick: 2, event_type: "teamplay_round_active".into(), ..EventRecord::default() },
+        ], 2_000);
+        let items = HashMap::from([(
+            20, ItemInfo { slot: "melee".into(), log_name: "schema_weapon".into() },
+        )]);
+        let no_items = HashMap::new();
+        for (fields, expected_without_schema, expected_with_schema, event_slot, schema_slot) in [
+            (json!({
+                "weapon": "Fixture_Unknown", "weapon_logclassname": "legacy", "weapon_log_class_name": "native",
+                "weapon_slot": "Primary",
+            }), "fixture_unknown", "fixture_unknown", "primary", "primary"),
+            (json!({"weapon": "", "weapon_logclassname": "Legacy", "weapon_log_class_name": "native"}), "legacy", "legacy", "", "melee"),
+            (json!({"weapon": " ", "weapon_logclassname": "", "weapon_log_class_name": "Stickybomb_Launcher"}), "stickybomb_launcher", "stickybomb_launcher", "", "melee"),
+            (json!({"weapon_log_class_name": "Stickybomb_Launcher"}), "stickybomb_launcher", "stickybomb_launcher", "", "melee"),
+            (json!({"weapon_slot": "Secondary"}), "", "schema_weapon", "secondary", "secondary"),
+            (json!({}), "", "schema_weapon", "", "melee"),
+            (json!({"weapon": "world"}), "world", "world", "", ""),
+        ] {
+            let mut fields = fields.as_object().unwrap().clone();
+            fields.extend(Map::from_iter([
+                ("attacker".into(), json!(2)), ("user_id".into(), json!(3)),
+                ("weapon_def_index".into(), json!(20)), ("custom_kill".into(), json!(25)),
+            ]));
+            let event = EventRecord { tick: 1_000, event_type: "player_death".into(), event: fields, ..EventRecord::default() };
+            for (metadata, weapon, slot) in [
+                (&no_items, expected_without_schema, event_slot),
+                (&items, expected_with_schema, schema_slot),
+            ] {
+                let deaths = normalized_deaths(std::slice::from_ref(&event), &rounds, &DemoContext::default(), metadata);
+                let death = &deaths[0];
+                assert_eq!(death.weapon, weapon, "{:?}", event.event);
+                assert_eq!(death.weapon_slot, slot, "{:?}", event.event);
+                assert_eq!(death.weapon_def_index, 20);
+                assert_eq!(death.custom_kill, 25);
+            }
+        }
+    }
+
+    #[test]
+    fn rocket_collision_overrides_proximity_only_for_unique_valid_evidence() {
+        let mut death = Death { event_tick: 100, packet_sequence: 5, inflictor_ent_index: 365, victim_ent_index: 2,
+            weapon: "rocketlauncher".into(), weapon_id: 22, weapon_def_index: 18, ..Death::default() };
+        death.state.victim = position_state(0.0, 0.0, 0.0);
+        death.state.attacker = Map::from_iter([("weapon_handles".into(), json!([123]))]);
+        let mut scan = StateScan::default();
+        scan.projectile_tracks.insert(365, vec![(100, Map::from_iter([
+            ("position".into(), json!([10, 0, 0])), ("projectile_type".into(), json!("rocket")),
+            ("launcher_handle".into(), json!(123)),
+        ]))]);
+        let explosion = RocketExplosion { packet_sequence: 5, weapon_id: 22, weapon_def_index: 18, contact_entity: 0, position: [10.0, 0.0, 0.0] };
+        assert_eq!(matching_projectile(&death, &scan).unwrap()["impact_proximity"], "direct");
+        scan.rocket_explosions.insert(5, vec![explosion.clone()]);
+        assert_eq!(matching_projectile(&death, &scan).unwrap()["impact_proximity"], "splash");
+        scan.rocket_explosions.get_mut(&5).unwrap()[0].contact_entity = 2;
+        assert_eq!(matching_projectile(&death, &scan).unwrap()["impact_proximity"], "direct");
+        scan.rocket_explosions.get_mut(&5).unwrap().extend([explosion.clone()]);
+        assert_eq!(matching_projectile(&death, &scan).unwrap()["impact_proximity"], "direct");
+        scan.rocket_explosions.insert(5, vec![RocketExplosion { contact_entity: 2047, ..explosion }]);
+        assert_eq!(matching_projectile(&death, &scan).unwrap()["impact_proximity"], "direct");
+    }
+
+    fn movement_state(on_ground: bool, z: f64, velocity_z: f64) -> PlayerHistorySample {
+        PlayerHistorySample::from_state(&Map::from_iter([
             ("on_ground".into(), json!(on_ground)),
             ("position".into(), json!([0.0, 0.0, z])),
             ("velocity".into(), json!([0.0, 0.0, velocity_z])),
             ("blast_jumping".into(), json!(false)),
-        ])
+        ]))
     }
 
     fn position_state(x: f64, y: f64, z: f64) -> Map<String, Value> {
@@ -1996,6 +2243,98 @@ mod tests {
             "tf2-demo-toolkit-bookmark-{name}-{}-{nonce}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn reused_projectile_index_keeps_flight_evidence_with_the_matched_rocket() {
+        let root = bookmark_test_directory("projectile-index-reuse");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("state_samples.ndjson");
+        let rocket = |x: f64| json!({
+            "entity_id": 345,
+            "launcher_handle": 123,
+            "projectile_type": "rocket",
+            "position": [x, 0.0, 128.0],
+        });
+        let packets = [
+            json!({"server_tick": 900, "projectiles": [rocket(500.0)]}),
+            json!({"server_tick": 990, "removed_projectiles": [345]}),
+            json!({"server_tick": 990, "projectiles": [rocket(0.0)]}),
+            json!({"server_tick": 999, "projectiles": [rocket(50.0)]}),
+            json!({"server_tick": 1_000, "removed_projectiles": [345]}),
+        ];
+        let ndjson = packets.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        fs::write(&path, ndjson).unwrap();
+        let (scan, _) = scan_state_stream(&path, &[], &[], None, None, None, None, &|_| {}).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        let mut death = Death { event_tick: 1_000, weapon: "rocketlauncher".into(), ..Death::default() };
+        death.state.attacker.insert("weapon_handles".into(), json!([123]));
+        death.state.victim = position_state(140.0, 0.0, 128.0);
+        death.state.victim_airborne_before_projectile_impact = true;
+        let splash = matching_projectile(&death, &scan).unwrap();
+        assert_eq!(splash["launch_tick"], json!(990));
+        assert_eq!(splash["impact_tick"], json!(1_000));
+        assert_eq!(splash["tracked_path_distance"], json!(50.0));
+        assert_eq!(splash["impact_proximity"], json!("splash"));
+        death.state.projectile = Some(splash);
+        let tags = kill_tags(&death);
+        assert!(tags.contains("confirmed_airshot"));
+        assert!(!tags.contains("long_flight_airshot"));
+
+        death.state.victim = position_state(60.0, 0.0, 128.0);
+        death.state.projectile = matching_projectile(&death, &scan);
+        assert!(kill_tags(&death).contains("direct_airshot"));
+    }
+
+    #[test]
+    fn lethal_projectile_event_sets_impact_tick_for_the_matching_live_track() {
+        let rounds = build_rounds(&[
+            EventRecord { tick: 1, event_type: "teamplay_round_start".into(), ..EventRecord::default() },
+            EventRecord { tick: 2, event_type: "teamplay_round_active".into(), ..EventRecord::default() },
+        ], 2_000);
+        for (inflictor, launch, removal, expected_impact, long_flight) in [
+            (Some(390), 974, 1_200, 1_000, false),
+            (Some(390), 950, 1_200, 1_000, true),
+            (Some(391), 974, 1_200, 1_200, true),
+            (None, 974, 1_200, 1_200, true),
+            (Some(390), 974, 998, 998, false),
+        ] {
+            let mut event = EventRecord {
+                event_type: "player_death".into(),
+                server_tick: Some(1_000),
+                demo_tick: 900,
+                event: Map::from_iter([
+                    ("attacker".into(), json!(3)),
+                    ("user_id".into(), json!(5)),
+                    ("weapon".into(), json!("crusaders_crossbow")),
+                ]),
+                ..EventRecord::default()
+            };
+            if let Some(entity) = inflictor {
+                event.event.insert("inflictor_ent_index".into(), json!(entity));
+            }
+            let mut death = normalized_deaths(&[event], &rounds, &DemoContext::default(), &HashMap::new()).remove(0);
+            death.state.attacker.insert("weapon_handles".into(), json!([123]));
+            death.state.victim = position_state(100.0, 0.0, 128.0);
+            death.state.victim_airborne_before_projectile_impact = true;
+
+            let arrow = |x: f64| Map::from_iter([
+                ("launcher_handle".into(), json!(123)),
+                ("projectile_type".into(), json!("healingarrow")),
+                ("position".into(), json!([x, 0.0, 128.0])),
+            ]);
+            let mut scan = StateScan::default();
+            scan.projectile_tracks.insert(390, vec![(launch, arrow(0.0)), (997, arrow(100.0))]);
+            scan.projectile_removals.insert(390, vec![ProjectileRemoval { tick: removal, sample_count: 2 }]);
+
+            let projectile = matching_projectile(&death, &scan).unwrap();
+            assert_eq!(projectile["impact_tick"], json!(expected_impact), "inflictor {inflictor:?}, launch {launch}, removal {removal}");
+            death.state.projectile = Some(projectile);
+            let tags = kill_tags(&death);
+            assert!(tags.contains("confirmed_airshot"));
+            assert_eq!(tags.contains("long_flight_airshot"), long_flight);
+        }
     }
 
     #[test]
@@ -2029,7 +2368,7 @@ mod tests {
                 ("position".into(), json!([100.0, 0.0, 128.0])),
             ])),
         ]);
-        scan.projectile_removals.insert(598, vec![1_000]);
+        scan.projectile_removals.insert(598, vec![ProjectileRemoval { tick: 1_000, sample_count: 2 }]);
         let projectile = matching_projectile(&original, &scan).expect("Original must match its rocket");
         assert_eq!(projectile["airshot_eligible"], json!(true));
         assert!(!projectile_matches_weapon("pipe", "quake_rl"));
@@ -2086,6 +2425,30 @@ mod tests {
     }
 
     #[test]
+    fn history_preserves_horizontal_updates_and_deduplicates_repeated_state() {
+        let path = bookmark_test_directory("history");
+        let records = [(100, 0), (101, 1), (102, 1), (103, 2)].map(|(tick, x)| {
+            json!({"server_tick": tick, "players": [{
+                "user_id": 12, "entity_id": 5, "position": [x, 50, 90],
+                "class": "medic", "team": 3, "medigun": "Kritzkrieg",
+                "shield_charging": true, "health": 95, "life_state": "alive"
+            }]}).to_string()
+        });
+        fs::write(&path, records.join("\n")).unwrap();
+        let (scan, _) = scan_state_stream(&path, &[], &[], None, None, None, None, &|_| {}).unwrap();
+        fs::remove_file(path).unwrap();
+
+        let history = &scan.player_history[&12];
+        assert_eq!(history.iter().map(|(tick, _)| *tick).collect::<Vec<_>>(), [100, 101, 103]);
+        let sample = player_state_before(&scan, 12, 102).unwrap();
+        assert_eq!(sample.medic_team.as_deref(), Some("blu"));
+        assert_eq!(sample.on_ground, None);
+        assert!(sample.has_kritz);
+        assert_eq!(next_alive_tick(&scan, 12, 101), Some(103));
+        assert_eq!(last_shield_charge_tick(&scan, 12, 102, 5), Some(101));
+    }
+
+    #[test]
     fn elevated_stationary_player_is_not_an_airshot() {
         let mut scan = StateScan::default();
         scan.player_history.insert(42, vec![
@@ -2119,6 +2482,29 @@ mod tests {
             (999, movement_state(false, 240.0, 70.0)),
         ]);
         assert!(player_airborne_before_impact(&scan, 42, 1_000, 0));
+    }
+
+    #[test]
+    fn landing_in_impact_guard_cancels_earlier_airborne_evidence() {
+        let mut scan = StateScan::default();
+        let airborne = vec![
+            (975, movement_state(true, 128.0, 0.0)),
+            (983, movement_state(false, 145.0, 190.0)),
+            (989, movement_state(false, 150.0, -90.0)),
+            (993, movement_state(false, 138.0, -160.0)),
+        ];
+        for guard in [AIRSHOT_STANDARD_IMPACT_GUARD_TICKS, AIRSHOT_LOOSE_CANNON_IMPACT_GUARD_TICKS] {
+            for landing_tick in [1_000 - guard, 999, 1_000] {
+                let mut history = airborne.clone();
+                history.push((landing_tick, movement_state(true, 128.0, 0.0)));
+                scan.player_history.insert(42, history);
+                assert_eq!(
+                    player_airborne_before_impact(&scan, 42, 1_000, guard),
+                    landing_tick == 1_000,
+                    "landing at {landing_tick} with a {guard}-tick guard",
+                );
+            }
+        }
     }
 
     #[test]
@@ -2212,10 +2598,11 @@ mod tests {
         append_bookmarks(
             &export,
             demo.to_str().unwrap(),
+            (&demo, &DemoImport::default()),
+            None,
             &DemoContext::default(),
             &mut candidates,
-        )
-        .unwrap();
+        );
 
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].bookmark_tick, Some(1_234));
@@ -2252,10 +2639,11 @@ mod tests {
         append_bookmarks(
             &export,
             demo.to_str().unwrap(),
+            (&demo, &DemoImport::default()),
+            None,
             &DemoContext::default(),
             &mut candidates,
-        )
-        .unwrap();
+        );
 
         assert_eq!(candidates.len(), 1);
         let bookmarked = &candidates[0];
@@ -2284,14 +2672,41 @@ mod tests {
         append_bookmarks(
             &export,
             demo.to_str().unwrap(),
+            (&demo, &DemoImport::default()),
+            None,
             &DemoContext::default(),
             &mut candidates,
-        )
-        .unwrap();
+        );
 
         assert_eq!(candidates.len(), 2);
         assert_eq!(candidates[0].candidate_id, "bookmark-1000-0");
         assert_eq!(candidates[1].candidate_id, "bookmark-1100-1");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn text_import_deduplicates_json_and_preserves_legacy_bookmark_ids() {
+        let root = bookmark_test_directory("text-import");
+        fs::create_dir_all(&root).unwrap();
+        let demo = root.join("match.dem");
+        fs::write(root.join("bookmarks.json"), br#"{"bookmarks":[{"tick":1700,"comment":"Saved Play"}]}"#).unwrap();
+        fs::write(root.join("_events.txt"), r#"
+[2018/08/26 22:43] Bookmark saved play ("match" at 1700)
+[2018/08/26 22:44] Bookmark early ("match" at 1000)
+[2018/08/26 22:44] Bookmark after end ("match" at 2500)
+"#).unwrap();
+        let imports = events_txt::collect(std::slice::from_ref(&demo));
+        let mut candidates = Vec::new();
+        let report = append_bookmarks(
+            &root, demo.to_str().unwrap(), (&demo, &imports[0]),
+            Some(2000), &DemoContext::default(), &mut candidates,
+        ).unwrap();
+        assert_eq!((report["imported"].as_u64(), report["duplicates"].as_u64(), report["out_of_range"].as_u64()), (Some(1), Some(1), Some(1)));
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates[0].candidate_id.starts_with("bookmark-text-1000-"));
+        assert_eq!(candidates[1].candidate_id, "bookmark-1700-0");
+        assert_eq!(candidates[1].bookmark_comment, "Saved Play");
+        assert_eq!(candidates[1].overall_score, BOOKMARK_SCORE);
         fs::remove_dir_all(root).unwrap();
     }
 }

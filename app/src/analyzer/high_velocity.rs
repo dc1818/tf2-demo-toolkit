@@ -5,7 +5,6 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::File,
-    io::{BufRead, BufReader},
     path::Path,
     sync::atomic::AtomicBool,
 };
@@ -95,110 +94,106 @@ fn vector(value: &Value) -> Option<Vector> {
     ])
 }
 
-pub(super) fn attach(
-    export: &Path,
-    manifest: &Value,
-    events: &[EventRecord],
-    deaths: &mut [Death],
-    cancelled: Option<&AtomicBool>,
-    governor: Option<&RuntimeGovernor>,
-) -> Result<()> {
-    if manifest["demo_capture"]["classification"].as_str() != Some("stv")
-        || manifest["parser_reported_incomplete"].as_bool() != Some(false)
-    {
-        return Ok(());
-    }
-    let Some(seconds) = manifest["server_tick_interval"]
-        .as_f64()
-        .filter(|value| *value > 0.0)
-    else {
-        return Ok(());
-    };
-    let accepted: HashSet<_> = deaths
-        .iter()
-        .map(|death| (death.packet_sequence, death.event_index))
-        .collect();
-    let mut hurts = HashMap::<_, usize>::new();
-    for event in events.iter().filter(|event| {
-        event.event_type == "player_hurt"
-            && event.tick_namespace == "server"
-            && event.server_tick.is_some()
-            && event
-                .event
-                .get("health")
-                .and_then(Value::as_i64)
-                .is_some_and(|health| health <= 0)
-    }) {
-        *hurts.entry(shot_key(event)).or_default() += 1;
-    }
-    let eligible: HashSet<_> = events
-        .iter()
-        .filter(|event| {
-            event.event_type == "player_death"
-                && event.tick_namespace == "server"
-                && event.server_tick.is_some_and(|tick| tick > 0)
-                && event.int(&["damage_bits"]) & BULLET_DAMAGE != 0
-                && event.int(&["inflictor_ent_index"]) > 0
-                && accepted.contains(&key(event))
-                && hurts.get(&shot_key(event)) == Some(&1)
-        })
-        .map(key)
-        .collect();
-    if eligible.is_empty() {
-        return Ok(());
-    }
-    let targets = positions(export, events, &eligible, seconds, cancelled, governor)?;
-    if targets.is_empty() {
-        return Ok(());
-    }
-    let proofs = verify_packets(export, &targets, seconds, cancelled, governor)?;
-    for death in deaths {
-        death.state.high_velocity = proofs
-            .get(&(death.packet_sequence, death.event_index))
-            .cloned();
-    }
-    Ok(())
+// Consume the same ordered deltas that the main analyzer already decoded.
+// Keep only the short movement history and verify nominated events against raw packets.
+pub(super) struct Scanner<'a> {
+    actions: std::iter::Peekable<std::vec::IntoIter<&'a EventRecord>>,
+    eligible: HashSet<EventKey>,
+    tracks: HashMap<i64, PlayerTrack>,
+    users: HashMap<i64, i64>,
+    targets: Vec<Target<'a>>,
+    remaining: usize,
+    seconds: f64,
 }
 
-fn positions<'a>(
-    export: &Path,
-    events: &'a [EventRecord],
-    eligible: &HashSet<EventKey>,
-    seconds: f64,
-    cancelled: Option<&AtomicBool>,
-    governor: Option<&RuntimeGovernor>,
-) -> Result<Vec<Target<'a>>> {
-    let path = export.join("state_samples.ndjson");
-    let source =
-        BufReader::new(File::open(&path).with_context(|| format!("missing {}", path.display()))?);
-    let mut actions: Vec<_> = events
-        .iter()
-        .filter(|event| round_boundary(&event.event_type) || player_boundary(&event.event_type))
-        .collect();
-    actions.sort_by_key(|event| key(event));
-    let mut actions = actions.into_iter().peekable();
-    let mut tracks = HashMap::<i64, PlayerTrack>::new();
-    let mut users = HashMap::<i64, i64>::new();
-    let mut targets = Vec::new();
-    let mut remaining = eligible.len();
-    for (index, line) in source.lines().enumerate() {
-        if index % 256 == 0 {
-            check_runtime(cancelled, governor)?;
+impl<'a> Scanner<'a> {
+    pub(super) fn new(
+        manifest: &Value,
+        events: &'a [EventRecord],
+        deaths: &[Death],
+    ) -> Option<Self> {
+        if manifest["demo_capture"]["classification"].as_str() != Some("stv")
+            || manifest["parser_reported_incomplete"].as_bool() != Some(false)
+        {
+            return None;
         }
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let state: Value = serde_json::from_str(&line)?;
-        let Some(packet) = state["packet_sequence"].as_i64() else {
-            continue;
+        let Some(seconds) = manifest["server_tick_interval"]
+            .as_f64()
+            .filter(|value| *value > 0.0)
+        else {
+            return None;
         };
+        let accepted: HashSet<_> = deaths
+            .iter()
+            .map(|death| (death.packet_sequence, death.event_index))
+            .collect();
+        let mut hurts = HashMap::<_, usize>::new();
+        for event in events.iter().filter(|event| {
+            event.event_type == "player_hurt"
+                && event.tick_namespace == "server"
+                && event.server_tick.is_some()
+                && event
+                    .event
+                    .get("health")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|health| health <= 0)
+        }) {
+            *hurts.entry(shot_key(event)).or_default() += 1;
+        }
+        let eligible: HashSet<_> = events
+            .iter()
+            .filter(|event| {
+                event.event_type == "player_death"
+                    && event.tick_namespace == "server"
+                    && event.server_tick.is_some_and(|tick| tick > 0)
+                    && event.int(&["damage_bits"]) & BULLET_DAMAGE != 0
+                    && event.int(&["inflictor_ent_index"]) > 0
+                    && accepted.contains(&key(event))
+                    && hurts.get(&shot_key(event)) == Some(&1)
+            })
+            .map(key)
+            .collect();
+        if eligible.is_empty() {
+            return None;
+        }
+        let mut actions: Vec<_> = events
+            .iter()
+            .filter(|event| round_boundary(&event.event_type) || player_boundary(&event.event_type))
+            .collect();
+        actions.sort_by_key(|event| key(event));
+        Some(Self {
+            actions: actions.into_iter().peekable(),
+            remaining: eligible.len(),
+            eligible,
+            seconds,
+            tracks: HashMap::new(),
+            users: HashMap::new(),
+            targets: Vec::new(),
+        })
+    }
+
+    pub(super) fn state(&mut self, state: &Value) {
+        if self.remaining == 0 {
+            return;
+        }
+        let Some(packet) = state["packet_sequence"].as_i64() else {
+            return;
+        };
+        let Self {
+            actions,
+            eligible,
+            tracks,
+            users,
+            targets,
+            remaining,
+            seconds,
+        } = self;
         let mut boundary_users = HashSet::new();
         let mut round_reset = false;
         while let Some(action) = actions.next_if(|event| event.packet_sequence <= packet) {
             if eligible.contains(&key(action)) {
-                remaining -= 1;
-                if let Some(target) = nominate(action, &tracks, &users, seconds) {
+                *remaining -= 1;
+                if let Some(target) = nominate(action, tracks, users, *seconds) {
                     targets.push(target);
                 }
             }
@@ -213,8 +208,8 @@ fn positions<'a>(
                 }
             }
         }
-        if remaining == 0 {
-            break;
+        if *remaining == 0 {
+            return;
         }
         for entity in rows(&state["removed_players"]).filter_map(Value::as_i64) {
             if let Some(user) = users.remove(&entity) {
@@ -275,24 +270,54 @@ fn positions<'a>(
             track.last = Some(sample);
         }
     }
-    // A final event can occur in a packet with no changed player state.
-    for action in actions {
-        if remaining == 0 {
-            break;
-        }
-        if eligible.contains(&key(action)) {
-            remaining -= 1;
-            if let Some(target) = nominate(action, &tracks, &users, seconds) {
-                targets.push(target);
+
+    pub(super) fn finish(
+        self,
+        export: &Path,
+        deaths: &mut [Death],
+        cancelled: Option<&AtomicBool>,
+        governor: Option<&RuntimeGovernor>,
+        progress: &dyn Fn(f64),
+    ) -> Result<()> {
+        let Self {
+            actions,
+            eligible,
+            mut tracks,
+            users,
+            mut targets,
+            mut remaining,
+            seconds,
+        } = self;
+        // A final event can occur in a packet with no changed player state.
+        for action in actions {
+            if remaining == 0 {
+                break;
+            }
+            if eligible.contains(&key(action)) {
+                remaining -= 1;
+                if let Some(target) = nominate(action, &tracks, &users, seconds) {
+                    targets.push(target);
+                }
+            }
+            if round_boundary(&action.event_type) {
+                tracks.clear();
+            } else {
+                tracks.remove(&action.int(&["user_id"]));
             }
         }
-        if round_boundary(&action.event_type) {
-            tracks.clear();
-        } else {
-            tracks.remove(&action.int(&["user_id"]));
+        if targets.is_empty() {
+            return Ok(());
         }
+        let proofs = verify_packets(export, &targets, seconds, cancelled, governor, &|part| {
+            progress(0.73 + part * 0.21)
+        })?;
+        for death in deaths {
+            death.state.high_velocity = proofs
+                .get(&(death.packet_sequence, death.event_index))
+                .cloned();
+        }
+        Ok(())
     }
-    Ok(targets)
 }
 
 fn nominate<'a>(
@@ -492,10 +517,10 @@ fn verify_packets(
     seconds: f64,
     cancelled: Option<&AtomicBool>,
     governor: Option<&RuntimeGovernor>,
+    progress: &dyn Fn(f64),
 ) -> Result<HashMap<EventKey, Evidence>> {
     let path = export.join("packets.ndjson");
-    let source =
-        BufReader::new(File::open(&path).with_context(|| format!("missing {}", path.display()))?);
+    let source = File::open(&path).with_context(|| format!("missing {}", path.display()))?;
     let mut requested = HashMap::<i64, HashSet<i64>>::new();
     let mut tracks = HashMap::new();
     let mut events = BTreeMap::<i64, HashMap<usize, &Target<'_>>>::new();
@@ -519,7 +544,7 @@ fn verify_packets(
     let mut fields = Fields::default();
     let mut tick = None;
     let mut round = 0;
-    for (packet, line) in source.lines().enumerate() {
+    for (packet, line) in super::progress_lines(source, progress).enumerate() {
         if packet % 256 == 0 {
             check_runtime(cancelled, governor)?;
         }

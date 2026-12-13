@@ -42,6 +42,20 @@ for file in ['README.md', 'THIRD_PARTY_NOTICES.md']:
 (data_root / 'BUILD.txt').write_text(f"Commit: {os.environ.get('GITHUB_SHA', 'local')}\nTarget: {a.target}\n", encoding='utf-8')
 (data_root / 'START-HERE.txt').write_text('TF2 Demo Toolkit beta\n\nNo Rust, Cargo, Visual Studio, Python or .NET installation is needed.\nKeep all files in this package together.\nWindows: run TF2_Demo_Toolkit.exe (or use the Setup.exe download).\nmacOS: open TF2 Demo Toolkit.app.\nLinux: run ./TF2_Demo_Toolkit.sh from a graphical desktop.\nRun ./install-desktop.sh after moving the folder to its permanent location to add the app menu icon.\n\nLinux requires glibc 2.35+ and a working X11/Wayland desktop and graphics drivers.\nTF2, HLAE and FFmpeg are separate recording requirements.\nHLAE recording is Windows-only.\nBeta builds are not publisher-signed or Apple-notarized.\n', encoding='utf-8')
 
+if windows:
+    tools = root / 'Tools'
+    tools.mkdir()
+    shutil.copy2(source / 'probe_crossbow.exe', tools)
+    for file in ('demo_dates.py', 'manual_output_preview.py'):
+        shutil.copy2(Path('tools') / file, tools)
+    for file in ('batch-output-plan.md', 'director-edit-preview.md', 'keyframe-example.json',
+                 'batch-stop-proposal.md', 'profile-restore-validation.md', 'demo-dates.md',
+                 'manual-output-preview.md', 'a05-crossbow-flight-probe.md'):
+        shutil.copy2(Path('docs') / file, tools)
+    with (data_root / 'START-HERE.txt').open('a', encoding='utf-8') as guide:
+        guide.write('\nSee Tools/director-edit-preview.md for Director edits and batch recording. '
+                    'The optional Python reports in Tools require Python 3.10 or later.\n')
+
 if mac:
     contents = root.parent
     shutil.copy2(branding / 'toolkit.icns', data_root / 'toolkit.icns')

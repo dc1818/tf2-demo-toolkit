@@ -1,0 +1,193 @@
+import { ScrollView } from "std-widgets.slint";
+import { Tf2Colors, Tf2Body, Tf2Heading, Tf2Panel } from "tf2-theme.slint";
+
+export struct GraphLine { peak: int, top: int, trace: image }
+export struct TimeLabel { text: string, fraction: float }
+export struct PathLabel { text: string, x: float, y: float, frag: bool }
+export struct MotionData {
+    version: int, count: int, start: int, end: int, identity: string, message: string,
+    times: [TimeLabel], cues: [float],
+}
+export struct MotionCursor {
+    path: image, labels: [PathLabel], grid: int, available: bool, speed: int, hp: int,
+}
+
+component Caption inherits Tf2Body { font-size: 12px; color: Tf2Colors.muted; }
+
+component Trace inherits Rectangle {
+    in property <GraphLine> series;
+    in property <string> name;
+    in property <color> ink;
+    in property <[float]> marks;
+    in property <float> fraction;
+    in property <int> value;
+    in property <bool> exact;
+    in property <bool> dense;
+    out property <length> gutter: root.dense ? 101px : 40px;
+    out property <length> plot-height: Math.max(1px, root.height - (root.dense ? 12px : 26px));
+    Caption {
+        x: root.dense ? 2px : root.gutter; y: root.dense ? parent.height / 2 - 14px : 0px;
+        height: 15px; text: root.name; color: root.ink;
+    }
+    Caption {
+        x: root.dense ? 2px : parent.width - self.width; y: root.dense ? parent.height / 2 : 0px;
+        width: root.dense ? 62px : 90px; height: 15px; horizontal-alignment: root.dense ? left : right;
+        text: "Peak " + root.series.peak; color: root.ink;
+    }
+    plot := Rectangle {
+        x: root.gutter; width: parent.width - self.x; y: root.dense ? 6px : 19px; height: root.plot-height;
+        for n in 3 : Rectangle {
+            visible: n != 1 || parent.height > 33px;
+            y: n * parent.height / 2; height: 1px; background: #3a3935;
+            Caption { width: 34px; height: 14px; x: -39px; y: -7px; horizontal-alignment: right; font-size: 11px; text: "" + (root.series.top * (2 - n) / 2); }
+        }
+        for f in root.marks : Rectangle { x: f * parent.width; width: 1px; background: #b88545; }
+        Image { width: parent.width; height: parent.height; image-fit: fill; source: root.series.trace; }
+        Rectangle { x: root.fraction * parent.width; width: 1px; background: #fff0d3; }
+        if root.exact : Rectangle {
+            width: 9px; height: 9px; border-radius: 5px; background: root.ink; border-color: #171816; border-width: 1.5px;
+            x: root.fraction * parent.width - 4px; y: (1 - root.value / Math.max(1,root.series.top)) * parent.height - 4px;
+        }
+    }
+}
+
+export struct PanelTagRow {
+    label: string, tick: string, before: string, primary: string, after: string,
+}
+
+component TagLine inherits Rectangle {
+    in property <PanelTagRow> group;
+    in property <bool> divider;
+    in property <bool> dense;
+    private property <length> pad: root.dense ? 3px : 5px;
+    height: Math.max(18px, labels.preferred-height) + 2 * root.pad;
+    if root.divider : Rectangle { x: 0px; y: 0px; height: 1px; width: parent.width; background: #464137; }
+    heading := Tf2Heading {
+        x: 0px; y: root.pad; height: 18px; font-size: 12px;
+        text: root.group.label; color: root.group.tick == "" ? #e6c697 : #91bdd9;
+        vertical-alignment: center;
+    }
+    Tf2Body {
+        x: heading.preferred-width + 6px; y: root.pad; height: 18px; font-size: 14px;
+        text: root.group.tick; color: #ccc0ab;
+    }
+    labels := StyledText {
+        x: 120px; y: root.pad; width: Math.max(1px, parent.width - self.x);
+        height: self.preferred-height; default-font-family: "Roboto Condensed";
+        default-font-size: 15px; default-color: #efdfc3;
+        text: root.group.primary == "" ? @markdown("\{root.group.before}") :
+            @markdown("\{root.group.before}<font color=\"#ffc06b\">**\{root.group.primary}**</font>\{root.group.after}");
+    }
+}
+
+export component MotionPanel inherits Tf2Panel {
+    in property <MotionData> data;
+    in property <string> title;
+    in property <[PanelTagRow]> tags;
+    in property <string> detail;
+    in property <string> score;
+    in property <bool> expanded;
+    in-out property <int> tick;
+    pure callback inspect(int, int, int, int) -> MotionCursor;
+    pure callback curve(int, bool, int, int) -> GraphLine;
+    private property <bool> side: root.expanded && root.width >= 745px;
+    private property <length> inset: 12px;
+    private property <length> gap: 16px;
+    private property <length> usable: root.width - 2 * root.inset;
+    private property <length> y0: 58px + tag-list.height;
+    changed tags => { tag-list.viewport-y = 0px; }
+    private property <length> space: root.height - root.y0 - 10px;
+    // Keep both axes legible when the timeline and graph toggle leave little vertical space.
+    private property <bool> dense-traces: root.space < (root.side ? 144px : 305px);
+    private property <float> fraction: Math.max(0, Math.min(1, (root.tick - root.data.start) / Math.max(1,root.data.end - root.data.start)));
+    private property <MotionCursor> cursor: root.data.count > 0 ? root.inspect(root.data.version,root.tick,Math.round(map.width / 1px),Math.round(map.height / 1px)) : {};
+    clip: true;
+    Tf2Heading { x: root.inset; y: 8px; width: parent.width - 155px; height: 23px; font-size: 19px; text: root.title; wrap: no-wrap; overflow: elide; }
+    Tf2Heading { x: root.width - self.width - root.inset; y: 8px; width: 120px; height: 22px; horizontal-alignment: right; font-size: 16px; text: root.score + " PTS"; color: #efad4a; }
+    Tf2Body { x: root.inset; y: 33px; height: 19px; width: root.usable - 139px; text: root.detail; overflow: elide; }
+    Caption { x: parent.width - self.width - root.inset; y: 33px; height: 19px; width: 136px; horizontal-alignment: right; text: root.data.identity; color: #89c8f1; }
+    tag-list := ScrollView {
+        x: root.inset; y: 53px; width: root.usable;
+        height: Math.min(Math.clamp(root.height - (root.side ? 216px : 299px), root.height < 270px ? 24px : 48px, 138px), groups.preferred-height);
+        horizontal-scrollbar-policy: always-off;
+        vertical-scrollbar-policy: as-needed;
+        viewport-width: self.visible-width;
+        viewport-height: Math.max(self.visible-height, groups.preferred-height);
+        groups := VerticalLayout {
+            width: Math.max(1px, tag-list.visible-width - 15px);
+            height: self.preferred-height;
+            for entry[index] in root.tags : TagLine {
+                group: entry; divider: index > 0; dense: root.height < 405px;
+            }
+        }
+    }
+    if root.data.count == 0 : Tf2Body { text: root.data.message; y: root.y0; width: parent.width; height: root.space; horizontal-alignment: center; color: Tf2Colors.muted; }
+
+    charts := Rectangle {
+        visible: root.data.count > 0;
+        x: root.inset; y: root.y0;
+        width: root.side ? (root.usable - root.gap) * 0.52 : root.usable;
+        height: root.side ? root.space : Math.min((root.space - 8px) * 0.555, root.space - 126px);
+        Tf2Heading { x: 0px; y: 0px; height: 20px; font-size: 14px; text: "MOVEMENT"; }
+        HorizontalLayout {
+            y: 0px; height: 20px; width: parent.width; spacing: 5px;
+            Rectangle { horizontal-stretch: 1; }
+            Caption { text: "Tick " + root.tick; }
+            if root.cursor.available : Tf2Body { text: root.cursor.speed + " units/s"; color: #89c8f1; }
+            if root.cursor.available : Tf2Body { text: "· " + root.cursor.hp + " HP"; color: #97dba0; }
+            if !root.cursor.available : Caption { text: "· No sample"; }
+        }
+        box := Rectangle {
+            y: 24px; width: parent.width; height: parent.height - (root.dense-traces ? 24px : 44px); background: #191a18; border-width: 1px; border-color: Tf2Colors.border;
+            speed := Trace {
+                x: 4px; y: 1px; width: parent.width - 21px; height: (parent.height - 20px) / 2;
+                dense: root.dense-traces; name: self.dense ? "SPEED" : "SPEED  /  units per second"; series: root.curve(root.data.version, false, Math.round((self.width - self.gutter) / 1px), Math.round(self.plot-height / 1px)); ink: #89c8f1; marks: root.data.cues;
+                value: root.cursor.speed; fraction: root.fraction; exact: root.cursor.available;
+            }
+            Trace {
+                x: speed.x; y: speed.y + speed.height; width: speed.width; height: speed.height;
+                dense: root.dense-traces; name: self.dense ? "HEALTH" : "HEALTH  /  HP"; series: root.curve(root.data.version, true, Math.round((self.width - self.gutter) / 1px), Math.round(self.plot-height / 1px)); ink: #97dba0; marks: root.data.cues;
+                value: root.cursor.hp; fraction: root.fraction; exact: root.cursor.available;
+            }
+            for l in root.data.times : Caption {
+                x: speed.x + speed.gutter + l.fraction * (speed.width - speed.gutter) - self.width / 2; y: parent.height - 18px;
+                width: 46px; height: 16px; text: l.text; horizontal-alignment: center; color: l.text == "0s" ? #ffc35f : Tf2Colors.muted;
+            }
+            TouchArea {
+                x: speed.x + speed.gutter; width: speed.width - speed.gutter; height: parent.height; mouse-cursor: crosshair;
+                function seek() {
+                    root.tick = root.data.start + Math.round(Math.max(0, Math.min(1, self.mouse-x / self.width)) * (root.data.end - root.data.start));
+                }
+                pointer-event(e) => { if e.kind == PointerEventKind.down { self.seek(); } }
+                moved => { if self.pressed { self.seek(); } }
+            }
+        }
+        if !root.dense-traces : Caption { x: 0px; y: parent.height - 18px; height: 18px; text: "Seconds from first cue   ·   Drag to inspect a tick"; }
+    }
+    overhead := Rectangle {
+        visible: root.data.count > 0;
+        x: root.side ? charts.x + charts.width + root.gap : root.inset;
+        y: root.side ? root.y0 : charts.y + charts.height + 8px;
+        width: root.width - self.x - root.inset; height: root.height - self.y - 10px;
+        Tf2Heading { x: 0px; y: 0px; height: 20px; font-size: 14px; text: "OVERHEAD PATH"; }
+        Caption { y: 0px; width: parent.width; height: 20px; horizontal-alignment: right; text: "GRID  /  " + root.cursor.grid + " UNITS"; }
+        map := Rectangle {
+            y: 24px; width: parent.width; height: parent.height - 48px; background: #191a18; border-width: 1px; border-color: Tf2Colors.border;
+            Image { source: root.cursor.path; width: parent.width; height: parent.height; image-fit: fill; }
+            Caption { x: 7px; y: 4px; text: "+Y ↑"; }
+            Caption { x: parent.width - 36px; y: parent.height - 20px; text: "+X →"; }
+            for tag in root.cursor.labels : Rectangle {
+                x: tag.x * 1px; y: tag.y * 1px; width: 48px; height: 18px; background: #272620;
+                Caption { text: tag.text; color: tag.frag ? #ffc35f : Tf2Colors.cream; width: parent.width; height: parent.height; horizontal-alignment: center; }
+            }
+        }
+        HorizontalLayout {
+            y: parent.height - 20px; width: parent.width; height: 18px; spacing: 9px;
+            Caption { text: "● Before cursor"; color: #89c8f1; }
+            Caption { text: "● After cursor"; color: #b6aa97; }
+            Caption { text: "● Frag"; color: #ffc35f; }
+            Rectangle { horizontal-stretch: 1; }
+            Caption { text: root.data.count + " samples"; }
+        }
+    }
+}
