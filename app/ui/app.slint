@@ -525,9 +525,6 @@ component CandidateColumnHeading inherits Text {
 }
 
 component CandidateTable inherits Rectangle {
-    in property <length> footer-height;
-    in property <bool> expanded;
-    callback toggle-graphs();
     callback play(int);
     in property <[CandidateRow]> rows;
     in property <bool> compact;
@@ -549,7 +546,8 @@ component CandidateTable inherits Rectangle {
     private property <length> extra: Math.clamp((root.usable-width - 720px - root.tags-width-px * 1px) / 4, 0px, 105px);
     private property <length> fixed-columns-width: 720px + 3 * root.extra;
     private property <length> usable-width: Math.max(0px, candidate-list.visible-width - root.scrollbar-gutter);
-    private property <length> tag-column-width: Math.max(root.tags-width-px * 1px, root.usable-width - root.fixed-columns-width);
+    // Let long primary tags elide before pushing Team behind the graph toggle.
+    private property <length> tag-column-width: Math.max(Math.max(118px, root.tags-width-px * 1px - 72px), root.usable-width - root.fixed-columns-width);
     private property <length> row-width: root.fixed-columns-width + root.tag-column-width;
     private property <length> rows-height: root.rows.length * root.row-height;
     private property <length> max-horizontal-scroll: Math.max(0px, root.row-width - root.usable-width);
@@ -646,7 +644,7 @@ component CandidateTable inherits Rectangle {
     }
 
     candidate-list := ScrollView {
-        x: 0px; y: root.row-height; width: root.width; height: Math.max(0px, root.height - root.row-height - root.footer-height);
+        x: 0px; y: root.row-height; width: root.width; height: Math.max(0px, root.height - root.row-height);
         horizontal-scrollbar-policy: as-needed;
         vertical-scrollbar-policy: as-needed;
         mouse-drag-pan-enabled: false;
@@ -760,12 +758,33 @@ component CandidateTable inherits Rectangle {
             }
         }
     }
-    if root.footer-height > 0px : Tf2Button {
-        x: 1px; y: root.height - root.footer-height + 1px; width: 202px; height: 30px;
-        label-font-size: 12px;
-        text: root.expanded ? "COLLAPSE GRAPHS VIEW" : "EXPAND GRAPHS VIEW";
-        clicked => { root.toggle-graphs(); }
+}
+
+component GraphToggle inherits Rectangle {
+    in property <bool> expanded;
+    callback clicked();
+    width: 30px;
+    background: hit.pressed ? Tf2Colors.neutral-pressed : hit.has-hover ? #395d75 : #2a4558;
+    border-color: hit.has-hover ? #8ab3cd : #52748a;
+    border-width: 1px;
+    accessible-role: button;
+    accessible-label: root.expanded ? "Collapse graphs" : "Expand graphs";
+    VerticalLayout {
+        alignment: center;
+        spacing: 5px;
+        Text {
+            height: 21px; font-size: 18px; color: #e9dbc3;
+            horizontal-alignment: center; vertical-alignment: center;
+            text: root.expanded ? "→" : "←";
+        }
+        Text {
+            height: root.expanded ? 112px : 84px;
+            font-size: 12px; font-family: "TF2 Build"; color: Tf2Colors.cream;
+            horizontal-alignment: center; vertical-alignment: center;
+            text: root.expanded ? "C\nO\nL\nL\nA\nP\nS\nE" : "E\nX\nP\nA\nN\nD";
+        }
     }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
 component ClassFilter inherits Rectangle {
@@ -792,33 +811,38 @@ component ClassFilter inherits Rectangle {
 
 component SecondsPicker inherits Rectangle {
     in-out property <int> seconds;
-    private property <int> page: 0;
+    private property <length> scroll-offset;
     height: 38px;
     background: area.pressed ? Tf2Colors.neutral-pressed : area.has-hover ? Tf2Colors.neutral-hover : Tf2Colors.panel-dark;
     border-width: 1px;
     border-color: area.has-hover ? Tf2Colors.border-bright : Tf2Colors.border;
     Text { x: 8px; width: parent.width - 24px; height: parent.height; text: root.seconds + "s"; color: Tf2Colors.cream; font-family: "Roboto Condensed"; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
     Text { x: parent.width - 20px; width: 16px; height: parent.height; text: "▼"; color: Tf2Colors.muted; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
-    area := TouchArea { clicked => { seconds-popup.show(); } }
+    area := TouchArea {
+        clicked => {
+            root.scroll-offset = -Math.clamp(root.seconds - 3, 0, 54) * 28px;
+            seconds-popup.show();
+        }
+    }
     seconds-popup := PopupWindow {
-        x: 0px; y: root.height; width: Math.max(190px, root.width); height: 250px;
+        x: root.width - self.width; y: root.height; width: Math.max(92px, root.width); height: 204px;
         Rectangle {
             background: Tf2Colors.panel;
             border-width: 1px; border-color: Tf2Colors.border-bright;
-            Rectangle {
+            seconds-list := ScrollView {
                 x: 4px; y: 4px; width: parent.width - 8px; height: 196px;
-                for slot in 7 : Rectangle {
-                    private property <int> second: root.page * 7 + slot;
-                    y: slot * 28px; width: parent.width; height: 28px; visible: second <= 60;
+                horizontal-scrollbar-policy: always-off;
+                vertical-scrollbar-policy: always-on;
+                mouse-drag-pan-enabled: false;
+                viewport-width: self.visible-width;
+                viewport-y <=> root.scroll-offset;
+                viewport-height: 61 * 28px;
+                for second in 61 : Rectangle {
+                    y: second * 28px; width: seconds-list.visible-width; height: 28px;
                     background: root.seconds == second ? Tf2Colors.gold : second-area.has-hover ? Tf2Colors.neutral-hover : Tf2Colors.panel-dark;
                     Text { width: parent.width; height: parent.height; text: second + "s"; color: Tf2Colors.cream; font-family: "Roboto Condensed"; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
                     second-area := TouchArea { clicked => { root.seconds = second; seconds-popup.close(); } }
                 }
-            }
-            HorizontalLayout { x: 4px; y: 210px; width: parent.width - 8px; height: 28px; spacing: 4px;
-                Tf2Button { width: 58px; height: 28px; text: "Prev"; label-font-size: 11px; enabled: root.page > 0; clicked => { root.page -= 1; } }
-                Tf2Body { text: (root.page + 1) + "/9"; horizontal-alignment: center; }
-                Tf2Button { width: 58px; height: 28px; text: "Next"; label-font-size: 11px; enabled: root.page < 8; clicked => { root.page += 1; } }
             }
         }
     }
@@ -1291,12 +1315,11 @@ export component AppWindow inherits Window {
         root.graphs-open = false;
     }
     private property <bool> can-graph: root.selected-count == 1 && root.preview-timeline.cues.length > 0 && !GuideFocus.active && (!root.compact || !root.candidate-filters-open);
-    private property <length> graph-footer-height: root.can-graph ? 34px : 0px;
     private property <bool> docked: root.can-graph && root.width >= 1340px && root.height >= 820px;
     in-out property <int> selected-count: 0;
     in-out property <bool> all-visible-selected: false;
     in-out property <length> candidate-horizontal-offset: 0px;
-    in-out property <int> lead-seconds: 8;
+    in-out property <int> lead-seconds: 3;
     in-out property <int> outro-seconds: 3;
     in-out property <string> capture-fps: "120";
     in-out property <string> recording-format: "MP4 - Standard";
@@ -1724,7 +1747,8 @@ export component AppWindow inherits Window {
             }
             HorizontalLayout {
                 vertical-stretch: 1; spacing: 8px;
-                CandidateTable { horizontal-stretch: 1; footer-height: root.graph-footer-height; expanded: root.graphs-open; toggle-graphs => { root.graphs-open = !root.graphs-open; } play(index) => { root.preview-row(index); } vertical-stretch: 1; rows: root.candidate-rows; compact: root.compact; tags-width-px: root.candidate-tags-width; horizontal-offset <=> root.candidate-horizontal-offset; drag(start, target, selecting, additive) => { root.drag-select-candidates(start, target, selecting, additive); } selection-done => { root.selection-changed(); } }
+                CandidateTable { horizontal-stretch: 1; play(index) => { root.preview-row(index); } vertical-stretch: 1; rows: root.candidate-rows; compact: root.compact; tags-width-px: root.candidate-tags-width; horizontal-offset <=> root.candidate-horizontal-offset; drag(start, target, selecting, additive) => { root.drag-select-candidates(start, target, selecting, additive); } selection-done => { root.selection-changed(); } }
+                if root.can-graph : GraphToggle { clicked => { root.graphs-open = true; } }
                 if root.docked : MotionPanel {
                     visible: !root.graphs-open;
                     width: Math.min(575px, root.width * 0.36); data: root.motion;
@@ -1764,11 +1788,17 @@ export component AppWindow inherits Window {
         }
 
         if root.selected-page == 1 && root.has-export && root.can-graph && root.graphs-open : Rectangle {
-            x: 0px; y: root.header-height; width: root.width; height: root.height - self.y - root.detail-height - root.graph-footer-height - (root.compact ? 108px : 127px);
+            x: 0px; y: root.header-height; width: root.width; height: root.height - self.y - root.detail-height - (root.compact ? 108px : 127px);
             background: #171816;
             TouchArea {}
+            collapse := GraphToggle {
+                expanded: true; x: root.compact ? 9px : 14px; y: self.x;
+                height: parent.height - self.y - 5px;
+                clicked => { root.graphs-open = false; }
+            }
             MotionPanel {
-                x: root.compact ? 9px : 14px; y: self.x; width: parent.width - self.x * 2; height: parent.height - self.y - 5px;
+                x: collapse.x + collapse.width + 6px; y: collapse.y;
+                width: parent.width - self.x - collapse.x; height: collapse.height;
                 data: root.motion; expanded: true;
                 title: root.preview-timeline.headline; tags: root.preview-timeline.tags; score: root.preview-timeline.score; detail: root.preview-timeline.detail;
                 tick <=> root.inspected-tick;

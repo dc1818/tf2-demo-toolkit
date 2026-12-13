@@ -461,7 +461,7 @@ impl Default for AppSettings {
             hlae_executable: PathBuf::new(), ffmpeg_executable: PathBuf::new(), recording_output_directory: PathBuf::new(), manual_hlae_launch_options: String::new(),
             batch_launch_options: String::new(), batch_group_victims: false, batch_short_names: false,
             performance_profile: "Medium".into(),
-            lead_seconds: 8, outro_seconds: 3,
+            lead_seconds: 3, outro_seconds: 3,
             capture_fps: 120, jpg_quality: 90, recording_format: "MP4 - Standard".into(), resolution: "2560x1440".into(),
             mp4_compatibility: "DaVinci Resolve / Universal".into(), mp4_video_codec: "H.264 / libx264".into(),
             mp4_pixel_format: "yuv420p".into(), mp4_h264_profile: "High".into(), mp4_crf: 18,

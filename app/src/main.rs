@@ -971,7 +971,6 @@ fn capture_ui_snapshots(directory: PathBuf) -> Result<()> {
         if let Some(root) = std::env::var_os("TF2_MOTION_FIXTURE") {
             motion::fixture(&ui, Path::new(&root), &candidates[0])?;
         }
-        ui.set_lead_seconds(5);
         ui.set_candidate_summary(format!("{} ranked candidates", candidates.len()).into());
         cases = vec![(1480.,860.,6,false),(900.,530.,6,false),(800.,480.,6,false),
             (1480.,860.,23,false),(1480.,860.,135,false),(900.,530.,135,false)];
@@ -1021,6 +1020,8 @@ fn capture_ui_snapshots(directory: PathBuf) -> Result<()> {
             ui.set_imported_demo_count(if step == 18 { 0 } else { 12 });
             ui.set_item_schema_available(step == 19);
             ui.set_item_schema(if step == 19 { "D:/TF2/tf/scripts/items/items_game.txt" } else { "" }.into());
+            // Exercise asymmetric padding separately from the default view.
+            ui.set_lead_seconds(if (301..=307).contains(&step) && step != 304 { 5 } else { 3 });
             ui.set_graphs_open(step == 304);
             ui.set_candidate_filters_open(step == 308);
             if step == 308 {
@@ -1161,22 +1162,20 @@ fn capture_ui_snapshots(directory: PathBuf) -> Result<()> {
                     };
                     let graph = ui.get_motion();
                     // Start inside the plot below the variable-height tag rows.
-                    drag(112., 285., 348.);
+                    drag(135., 285., 370.);
                     let tick = ui.get_inspected_tick();
                     let expected = graph.start + ((graph.end - graph.start) as f32 * 0.75).round() as i32;
                     anyhow::ensure!((tick - expected).abs() <= 2 + (graph.end - graph.start) / 100, "graph drag failed at {tick}, expected near {expected}");
                     let cues = ui.get_preview_timeline().cues;
                     let first = cues.row_data(0).unwrap().tick;
                     let last = cues.row_data(cues.row_count()-1).unwrap().tick;
-                    let bounds = ui.invoke_timeline_bounds(first, last, 5, 3);
+                    let bounds = ui.invoke_timeline_bounds(first, last, 3, 3);
                     let x = 211. + 660. * (first - bounds.view_start) as f32 / (bounds.view_end - bounds.view_start) as f32;
                     drag(x, 456., x);
                     anyhow::ensure!(ui.get_inspected_tick() == first, "timeline did not return the graphs to the first cue");
-                    // Both states must be clickable at the same point above the timeline.
-                    let toggle = || drag(66., 361., 66.);
-                    toggle();
+                    drag(24., 250., 24.);
                     anyhow::ensure!(!ui.get_graphs_open(), "collapse did not restore the table");
-                    toggle();
+                    drag(876., 250., 876.);
                     anyhow::ensure!(ui.get_graphs_open(), "expand did not reopen the panel");
                     ui.window().dispatch_event(WindowEvent::PointerExited);
                 }
