@@ -1408,37 +1408,81 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Fit guided pages to their content while retaining Candidates' wide layout.
-/// Windows display scaling is already reflected in the monitor's logical size.
+#[cfg(target_os = "windows")]
+fn monitor_work_area(origin: (i32, i32), size: (u32, u32)) -> Option<(i32, i32, u32, u32)> {
+    #[repr(C)]
+    struct Point { x: i32, y: i32 }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+    #[repr(C)]
+    struct MonitorInfo { size: u32, bounds: Rect, work: Rect, flags: u32 }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MonitorFromPoint(point: Point, flags: u32) -> *mut std::ffi::c_void;
+        fn GetMonitorInfoW(monitor: *mut std::ffi::c_void, info: *mut MonitorInfo) -> i32;
+    }
+
+    let point = Point { x: origin.0 + (size.0 / 2) as i32, y: origin.1 + (size.1 / 2) as i32 };
+    let mut info = MonitorInfo {
+        size: std::mem::size_of::<MonitorInfo>() as u32,
+        bounds: Rect::default(), work: Rect::default(), flags: 0,
+    };
+    // The point is inside the winit monitor, and info is a writable MONITORINFO.
+    if unsafe { GetMonitorInfoW(MonitorFromPoint(point, 0), &mut info) } == 0 {
+        return None;
+    }
+    let r = info.work;
+    Some((r.left, r.top, (r.right - r.left) as u32, (r.bottom - r.top) as u32))
+}
+
+fn visible_window_origin(previous: i32, start: i32, available: u32, outer: u32) -> i32 {
+    previous.clamp(start, start + available.saturating_sub(outer) as i32)
+}
+
 fn fit_window_to_page(ui: &AppWindow, initial: bool) {
     let _ = ui.window().with_winit_window(|window| {
-        if window.is_maximized() || ui.get_selected_page() == 4 { return; }
+        if window.is_maximized() || window.fullscreen().is_some() || ui.get_selected_page() == 4 { return; }
         let Some(monitor) = window.current_monitor()
             .or_else(|| window.available_monitors().next()) else { return };
+        let origin = monitor.position();
+        let size = monitor.size();
+        let work = (origin.x, origin.y, size.width, size.height);
+        #[cfg(target_os = "windows")]
+        let work = monitor_work_area((origin.x, origin.y), (size.width, size.height)).unwrap_or(work);
+        let (left, top, available_width, available_height) = work;
         let scale = window.scale_factor();
-        let screen = monitor.size().to_logical::<f64>(scale);
-        let comfortable = screen.width >= 1600.0 && screen.height >= 900.0;
+        let inner = window.inner_size();
+        let outer = window.outer_size();
+        let frame_width = outer.width.saturating_sub(inner.width);
+        let frame_height = outer.height.saturating_sub(inner.height);
+        let screen_width = f64::from(available_width) / scale;
+        let screen_height = f64::from(available_height) / scale;
+        let comfortable = screen_width >= 1600.0 && screen_height >= 900.0;
         let candidates = ui.get_selected_page() == 1;
         let requested_width: f64 = if candidates { 1480.0 } else if comfortable { 1320.0 } else { 1100.0 };
         let base_height = f64::from(ui.get_preferred_guided_height());
         let requested_height = if candidates { 860.0 } else if comfortable {
             108.0 + (base_height - 108.0) * 1.2
         } else { base_height };
-        let width = requested_width.min((screen.width - 48.0).max(800.0));
-        let height = requested_height.min((screen.height - 100.0).max(420.0));
-        let previous_position = window.outer_position().ok();
-        let _ = window.request_inner_size(winit::dpi::LogicalSize::new(width, height));
-        if initial {
-            // Reserve room for the widest/tallest page when choosing the initial
-            // anchor. Later navigation grows right/down without re-centering.
-            let envelope_width = 1480.0_f64.min((screen.width - 48.0).max(800.0));
-            let envelope_height = 860.0_f64.min((screen.height - 100.0).max(420.0));
-            let origin = monitor.position();
-            window.set_outer_position(winit::dpi::PhysicalPosition::new(
-                origin.x + (((screen.width - envelope_width) / 2.0).max(0.0) * scale) as i32,
-                origin.y + (((screen.height - envelope_height) / 4.0).max(0.0) * scale) as i32,
-            ));
-        } else if let Some(position) = previous_position {
+        let width = requested_width.min(f64::from(available_width.saturating_sub(frame_width)) / scale);
+        let height = requested_height.min(f64::from(available_height.saturating_sub(frame_height)) / scale);
+        // Slint may update its page-specific minimum after requesting the size.
+        // Keep the origin within the work area even when the minimum is larger.
+        let requested = winit::dpi::LogicalSize::new(width.max(1.0), height.max(1.0)).to_physical::<u32>(scale);
+        let previous = window.outer_position().ok();
+        let applied = window.request_inner_size(requested).unwrap_or(requested);
+        let outer_width = applied.width.saturating_add(frame_width);
+        let outer_height = applied.height.saturating_add(frame_height);
+        let center_x = left + (available_width.saturating_sub(outer_width) / 2) as i32;
+        let center_y = top + (available_height.saturating_sub(outer_height) / 2) as i32;
+        let anchor = previous.filter(|_| !initial)
+            .unwrap_or(winit::dpi::PhysicalPosition::new(center_x, center_y));
+        let position = winit::dpi::PhysicalPosition::new(
+            visible_window_origin(anchor.x, left, available_width, outer_width),
+            visible_window_origin(anchor.y, top, available_height, outer_height),
+        );
+        if previous != Some(position) {
             window.set_outer_position(position);
         }
     });
@@ -3565,6 +3609,14 @@ fn open_path(path: &Path) -> Result<()> {
 mod detail_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn page_growth_keeps_the_window_in_the_monitor_work_area() {
+        assert_eq!(visible_window_origin(320, 0, 1040, 890), 150);
+        assert_eq!(visible_window_origin(50, 0, 1040, 890), 50);
+        assert_eq!(visible_window_origin(-130, -1920, 1920, 1500), -1500);
+        assert_eq!(visible_window_origin(-40, 40, 700, 800), 40);
+    }
 
     #[test]
     fn compact_class_summary_preserves_every_selected_name() {
