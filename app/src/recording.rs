@@ -129,8 +129,6 @@ const RESOURCE_CACHE_VERSION: &str = "bundled_resources_v2";
 const RECORDING_FLUSH_TICKS: i64 = 133;
 const VDM_ACTION_GAP_TICKS: i64 = 2;
 const MANUAL_SEEK_STEP_TICKS: i64 = 15_000;
-// Match the historical manual seek pacing, without changing manual capture.
-const PREVIEW_SEEK_SETTLE_TICKS: i64 = 1;
 // TF2 demos normally run at 66.666... ticks per second. The one-second
 // workflow uses the nearest whole demo tick and is corrected by the next live
 // HLAE marker as soon as playback advances.
@@ -1578,7 +1576,7 @@ pub fn preview_candidate(candidate: &Candidate, settings: &AppSettings) -> Resul
     let cfg = game.join("cfg").join("tf2_demo_toolkit_preview.cfg");
     let previous_preview_cfg = fs::read(&cfg).ok();
     let log_name = format!("tf2tk_preview_{}.log", Utc::now().timestamp_millis());
-    fs::write(&cfg, preview_control_cfg(target_tick, &log_name))?;
+    fs::write(&cfg, format!("{}cl_predict 0\ncon_logfile {log_name}\n", offline_cfg()))?;
     let working_directory = game.parent().filter(|path| path.is_dir()).unwrap_or(game.as_path());
     let mut launch = Command::new(tf2);
     launch.current_dir(working_directory)
@@ -4076,50 +4074,38 @@ fn candidate_needs_spectator_focus(candidate: &Candidate) -> bool {
         && candidate.demo_context.pov_player_user_id.is_none()
 }
 
-// Use the established Manual HLAE jump size and schedule the next jump one
-// demo tick after the previous destination. Tiny tails play naturally.
-fn preview_seek_schedule(target_tick: i64) -> Vec<(i64, i64)> {
-    let target = target_tick.max(0);
-    let mut previous = 0_i64;
-    let mut schedule = Vec::new();
-    while previous.saturating_add(PREVIEW_SEEK_SETTLE_TICKS) < target {
-        let command_tick = previous.saturating_add(PREVIEW_SEEK_SETTLE_TICKS);
-        let destination = previous.saturating_add(MANUAL_SEEK_STEP_TICKS).min(target);
-        schedule.push((command_tick, destination));
-        previous = destination;
-    }
-    schedule
-}
-
-fn preview_control_cfg(target_tick: i64, log_name: &str) -> String {
-    let mut cfg = format!("{}cl_predict 0\ncon_logfile {log_name}\nalias tf2tk_preview_noop \"\"\n", offline_cfg());
-    for (index, (command_tick, destination)) in preview_seek_schedule(target_tick).iter().enumerate() {
-        let name = format!("tf2tk_preview_seek_{:03}", index + 1);
-        // Disarm before seeking so the engine cannot replay the same jump.
-        cfg.push_str(&format!(
-            "alias {name} \"alias {name} tf2tk_preview_noop; echo TF2TK_PREVIEW_SEEK {command_tick} {destination}; demo_gototick {destination}\"\n"
-        ));
-    }
-    cfg
-}
-
 fn preview_vdm_text(candidate: &Candidate, target_tick: i64) -> String {
-    let target_tick = target_tick.max(0);
     let mut lines = vec!["demoactions".to_owned(), "{".to_owned()];
     let mut action = 1;
-    for (index, (command_tick, _)) in preview_seek_schedule(target_tick).iter().enumerate() {
+    add_vdm_action(
+        &mut lines,
+        &mut action,
+        "SkipAhead",
+        "TF2 Demo Toolkit seek",
+        1,
+        Some(target_tick),
+        "",
+    );
+    if candidate_needs_spectator_focus(candidate) {
         add_vdm_action(
-            &mut lines, &mut action, "PlayCommands", "TF2 Demo Toolkit staged preview seek",
-            *command_tick, None, &format!("tf2tk_preview_seek_{:03}", index + 1),
+            &mut lines,
+            &mut action,
+            "PlayCommands",
+            "Focus selected STV candidate",
+            target_tick + 1,
+            None,
+            &format!("spec_autodirector 0; spec_player #{}; spec_mode 4", candidate.attacker_user_id),
         );
     }
-    let mut ready = format!("echo TF2TK_PREVIEW_READY {target_tick}");
-    if candidate_needs_spectator_focus(candidate) {
-        ready.push_str(&format!("; spec_autodirector 0; spec_player #{}; spec_mode 4", candidate.attacker_user_id));
-    }
+    // Diagnostic only: the historical native SkipAhead remains the sole seek.
     add_vdm_action(
-        &mut lines, &mut action, "PlayCommands", "Preview destination reached",
-        target_tick.saturating_add(1), None, &ready,
+        &mut lines,
+        &mut action,
+        "PlayCommands",
+        "Preview destination reached",
+        target_tick.saturating_add(2),
+        None,
+        &format!("echo TF2TK_PREVIEW_READY {target_tick}"),
     );
     lines.push("}".into());
     lines.join("\n")
@@ -8442,43 +8428,15 @@ mod recording_tests {
     }
 
     #[test]
-    fn preview_fast_seek_uses_the_historical_one_tick_pacing() {
-        let target = 322_876;
-        let schedule = preview_seek_schedule(target);
-        assert_eq!(schedule.len(), 22);
-        assert_eq!(schedule[0], (1, 15_000));
-        assert_eq!(schedule[1], (15_001, 30_000));
-        assert_eq!(schedule[21], (315_001, target));
-        let mut previous = 0;
-        for (at, destination) in &schedule {
-            assert_eq!(*at, previous + 1);
-            assert!(*destination > *at && *destination - previous <= 15_000);
-            previous = *destination;
-        }
-        assert_eq!(previous, target);
-        let vdm = preview_vdm_text(&Candidate::default(), target);
-        let cfg = preview_control_cfg(target, "test_preview.log");
-        assert!(vdm.contains("starttick \"1\""));
-        assert!(vdm.contains("starttick \"15001\""));
-        assert!(vdm.contains("starttick \"322877\""));
-        assert!(vdm.contains("commands \"tf2tk_preview_seek_022\""));
-        assert!(cfg.contains("alias tf2tk_preview_seek_022 tf2tk_preview_noop; echo TF2TK_PREVIEW_SEEK 315001 322876; demo_gototick 322876"));
-        assert!(cfg.contains("cl_predict 0"));
-        assert!(cfg.contains("con_logfile test_preview.log"));
-        assert!(!vdm.contains("spec_player"));
+    fn preview_restores_native_single_skipahead_for_long_pov_demos() {
+        let vdm = preview_vdm_text(&Candidate::default(), 322_876);
+        assert_eq!(vdm.matches("factory \"SkipAhead\"").count(), 1);
+        assert!(vdm.contains("starttick \"1\"\n        skiptotick \"322876\""));
+        assert!(vdm.contains("TF2TK_PREVIEW_READY 322876"));
+        assert!(!vdm.contains("demo_gototick"));
+        assert!(!vdm.contains("demo_timescale"));
         assert!(!vdm.contains("demo_pause"));
-        assert!(!vdm.contains("SkipAhead"));
-        assert!(!cfg.contains("demo_timescale"));
-    }
-
-    #[test]
-    fn preview_short_destinations_do_not_seek_at_or_past_target() {
-        for tick in [0, 1] {
-            assert!(preview_seek_schedule(tick).is_empty());
-        }
-        assert_eq!(preview_seek_schedule(2), vec![(1, 2)]);
-        assert_eq!(preview_seek_schedule(15_001), vec![(1, 15_000)]);
-        assert_eq!(preview_seek_schedule(15_002), vec![(1, 15_000), (15_001, 15_002)]);
+        assert!(!vdm.contains("spec_player"));
     }
 
     #[test]
