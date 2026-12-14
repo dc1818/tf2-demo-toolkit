@@ -1575,7 +1575,8 @@ pub fn preview_candidate(candidate: &Candidate, settings: &AppSettings) -> Resul
 
     let cfg = game.join("cfg").join("tf2_demo_toolkit_preview.cfg");
     let previous_preview_cfg = fs::read(&cfg).ok();
-    fs::write(&cfg, format!("{}cl_predict 0\n", offline_cfg()))?;
+    let log_name = format!("tf2tk_preview_{}.log", Utc::now().timestamp_millis());
+    fs::write(&cfg, format!("{}cl_predict 0\ncon_logfile {log_name}\n", offline_cfg()))?;
     let working_directory = game.parent().filter(|path| path.is_dir()).unwrap_or(game.as_path());
     let mut launch = Command::new(tf2);
     launch.current_dir(working_directory)
@@ -4096,6 +4097,16 @@ fn preview_vdm_text(candidate: &Candidate, target_tick: i64) -> String {
             &format!("spec_autodirector 0; spec_player #{}; spec_mode 4", candidate.attacker_user_id),
         );
     }
+    // Diagnostic only: the historical native SkipAhead remains the sole seek.
+    add_vdm_action(
+        &mut lines,
+        &mut action,
+        "PlayCommands",
+        "Preview destination reached",
+        target_tick.saturating_add(2),
+        None,
+        &format!("echo TF2TK_PREVIEW_READY {target_tick}"),
+    );
     lines.push("}".into());
     lines.join("\n")
 }
@@ -8414,6 +8425,18 @@ mod recording_tests {
         assert!(cfg.contains(
             "alias tf2frag_manual_seek_arm_ready \"alias tf2frag_manual_ready tf2frag_manual_ready_do\""
         ));
+    }
+
+    #[test]
+    fn preview_restores_native_single_skipahead_for_long_pov_demos() {
+        let vdm = preview_vdm_text(&Candidate::default(), 322_876);
+        assert_eq!(vdm.matches("factory \"SkipAhead\"").count(), 1);
+        assert!(vdm.contains("starttick \"1\"\n        skiptotick \"322876\""));
+        assert!(vdm.contains("TF2TK_PREVIEW_READY 322876"));
+        assert!(!vdm.contains("demo_gototick"));
+        assert!(!vdm.contains("demo_timescale"));
+        assert!(!vdm.contains("demo_pause"));
+        assert!(!vdm.contains("spec_player"));
     }
 
     #[test]
