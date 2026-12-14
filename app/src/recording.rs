@@ -129,6 +129,11 @@ const RESOURCE_CACHE_VERSION: &str = "bundled_resources_v2";
 const RECORDING_FLUSH_TICKS: i64 = 133;
 const VDM_ACTION_GAP_TICKS: i64 = 2;
 const MANUAL_SEEK_STEP_TICKS: i64 = 15_000;
+// Native preview only. Allow normal playback between each forward jump.
+const PREVIEW_SEEK_SETTLE_TICKS: i64 = 67;
+const PREVIEW_SEEK_STEPS: [Option<i64>; 4] = [Some(MANUAL_SEEK_STEP_TICKS), Some(5_000), Some(1_000), None];
+const PREVIEW_STARTED_MARKER: &str = "TF2TK_PREVIEW_PLAYBACK_STARTED";
+const PREVIEW_READY_MARKER: &str = "TF2TK_PREVIEW_READY";
 // TF2 demos normally run at 66.666... ticks per second. The one-second
 // workflow uses the nearest whole demo tick and is corrected by the next live
 // HLAE marker as soon as playback advances.
@@ -1571,11 +1576,26 @@ pub fn preview_candidate(candidate: &Candidate, settings: &AppSettings) -> Resul
 
     let (target_tick, _) = clip_window(candidate, settings);
     let playback_vdm = staged_path.with_extension("vdm");
-    fs::write(&playback_vdm, preview_vdm_text(candidate, target_tick))?;
-
     let cfg = game.join("cfg").join("tf2_demo_toolkit_preview.cfg");
     let previous_preview_cfg = fs::read(&cfg).ok();
-    fs::write(&cfg, format!("{}cl_predict 0\n", offline_cfg()))?;
+    // Each launch has a separate preserved log, so a previous preview cannot
+    // authorize retry or suppress retry for this attempt.
+    let log_prefix = format!("tf2tk_preview_{}", Utc::now().timestamp_millis());
+    let prepare_attempt = |attempt: usize| {
+        write_preview_attempt(candidate, target_tick, attempt, &playback_vdm, &cfg, &game, &log_prefix)
+    };
+    let first_log = match prepare_attempt(0) {
+        Ok(log) => log,
+        Err(error) => {
+            let _ = fs::remove_file(&playback_vdm);
+            let _ = fs::remove_file(&staged_path);
+            match &previous_preview_cfg {
+                Some(bytes) => { let _ = fs::write(&cfg, bytes); }
+                None => { let _ = fs::remove_file(&cfg); }
+            }
+            return Err(error);
+        }
+    };
     let working_directory = game.parent().filter(|path| path.is_dir()).unwrap_or(game.as_path());
     let mut launch = Command::new(tf2);
     launch.current_dir(working_directory)
@@ -1604,10 +1624,43 @@ pub fn preview_candidate(candidate: &Candidate, settings: &AppSettings) -> Resul
             ));
         }
     };
+    let candidate = candidate.clone();
     thread::spawn(move || {
-        let _ = child.wait();
-        thread::sleep(Duration::from_millis(2500));
-        while windows_process_is_running(&tf_process_name) {
+        let mut log = first_log;
+        for attempt in 0..PREVIEW_SEEK_STEPS.len() {
+            let exit = child.wait();
+            thread::sleep(Duration::from_millis(2500));
+            // A new TF2 process must never be interrupted or joined by a retry.
+            let other_process = windows_process_is_running(&tf_process_name)
+                || windows_process_is_running("tf.exe")
+                || windows_process_is_running("tf_win64.exe");
+            let (started, ready) = preview_log_markers(&log);
+            if !preview_should_retry(attempt, exit.as_ref().is_ok_and(|status| !status.success()), started, ready)
+                || other_process
+            {
+                break;
+            }
+            // Only an abnormal exit while still reaching the requested
+            // preview tick authorizes a retry. Ordinary quits do not restart TF2.
+            match write_preview_attempt(&candidate, target_tick, attempt + 1, &playback_vdm, &cfg, &game, &log_prefix) {
+                Ok(next_log) => log = next_log,
+                Err(error) => {
+                    eprintln!("TF2 preview retry preparation failed: {error:#}");
+                    break;
+                }
+            }
+            match launch.spawn() {
+                Ok(next_child) => child = next_child,
+                Err(error) => {
+                    eprintln!("TF2 preview retry launch failed: {error}");
+                    break;
+                }
+            }
+        }
+        while windows_process_is_running(&tf_process_name)
+            || windows_process_is_running("tf.exe")
+            || windows_process_is_running("tf_win64.exe")
+        {
             thread::sleep(Duration::from_secs(1));
         }
         let _ = fs::remove_file(playback_vdm);
@@ -4073,31 +4126,78 @@ fn candidate_needs_spectator_focus(candidate: &Candidate) -> bool {
         && candidate.demo_context.pov_player_user_id.is_none()
 }
 
-fn preview_vdm_text(candidate: &Candidate, target_tick: i64) -> String {
+// (command tick, absolute destination). Short tails play through naturally;
+// no command is emitted at or after its own destination.
+fn preview_seek_schedule(target_tick: i64, max_step: Option<i64>) -> Vec<(i64, i64)> {
+    let Some(step) = max_step.filter(|step| *step > PREVIEW_SEEK_SETTLE_TICKS) else {
+        return Vec::new();
+    };
+    let target = target_tick.max(0);
+    let mut schedule = Vec::new();
+    let mut previous = 0_i64;
+    while previous.saturating_add(PREVIEW_SEEK_SETTLE_TICKS) < target {
+        let command_tick = previous.saturating_add(PREVIEW_SEEK_SETTLE_TICKS);
+        let destination = previous.saturating_add(step).min(target);
+        schedule.push((command_tick, destination));
+        previous = destination;
+    }
+    schedule
+}
+
+fn preview_vdm_text(candidate: &Candidate, target_tick: i64, max_step: Option<i64>) -> String {
+    let target_tick = target_tick.max(0);
     let mut lines = vec!["demoactions".to_owned(), "{".to_owned()];
     let mut action = 1;
     add_vdm_action(
-        &mut lines,
-        &mut action,
-        "SkipAhead",
-        "TF2 Demo Toolkit seek",
-        1,
-        Some(target_tick),
-        "",
+        &mut lines, &mut action, "PlayCommands", "Initialize preview playback",
+        1, None, &format!("demo_timescale 1; echo {PREVIEW_STARTED_MARKER}"),
     );
-    if candidate_needs_spectator_focus(candidate) {
+    for (command_tick, destination) in preview_seek_schedule(target_tick, max_step) {
         add_vdm_action(
-            &mut lines,
-            &mut action,
-            "PlayCommands",
-            "Focus selected STV candidate",
-            target_tick + 1,
-            None,
-            &format!("spec_autodirector 0; spec_player #{}; spec_mode 4", candidate.attacker_user_id),
+            &mut lines, &mut action, "PlayCommands", "TF2 Demo Toolkit staged preview seek",
+            command_tick, None,
+            &format!("echo TF2TK_PREVIEW_SEEK {command_tick} {destination}; demo_gototick {destination}"),
         );
     }
+    let mut ready = format!("echo {PREVIEW_READY_MARKER} {target_tick}");
+    if candidate_needs_spectator_focus(candidate) {
+        ready.push_str(&format!("; spec_autodirector 0; spec_player #{}; spec_mode 4", candidate.attacker_user_id));
+    }
+    add_vdm_action(
+        &mut lines, &mut action, "PlayCommands", "Preview destination reached",
+        target_tick.saturating_add(1).max(2), None, &ready,
+    );
     lines.push("}".into());
     lines.join("\n")
+}
+
+fn write_preview_attempt(
+    candidate: &Candidate, target_tick: i64, attempt: usize, vdm: &Path,
+    cfg: &Path, game: &Path, log_prefix: &str,
+) -> Result<PathBuf> {
+    let log_name = format!("{log_prefix}_{}.log", attempt + 1);
+    let log = game.join(&log_name);
+    fs::write(vdm, preview_vdm_text(candidate, target_tick, PREVIEW_SEEK_STEPS[attempt]))?;
+    fs::write(cfg, format!("{}cl_predict 0\ncon_logfile {log_name}\n", offline_cfg()))?;
+    Ok(log)
+}
+
+fn preview_log_markers(path: &Path) -> (bool, bool) {
+    let Ok(file) = File::open(path) else { return (false, false); };
+    let mut started = false;
+    let mut ready = false;
+    for line in BufReader::new(file).lines().map_while(|line| line.ok()) {
+        // Ignore console command echoes (e.g. an echoed VDM command).
+        let marker = |name: &str| line.split_whitespace().any(|word| word == name)
+            && !line.contains("echo ");
+        started |= marker(PREVIEW_STARTED_MARKER);
+        ready |= marker(PREVIEW_READY_MARKER);
+    }
+    (started, ready)
+}
+
+fn preview_should_retry(attempt: usize, abnormal_exit: bool, started: bool, ready: bool) -> bool {
+    attempt + 1 < PREVIEW_SEEK_STEPS.len() && abnormal_exit && started && !ready
 }
 
 fn manual_seek_targets(target_tick: i64) -> Vec<i64> {
@@ -8414,6 +8514,55 @@ mod recording_tests {
         assert!(cfg.contains(
             "alias tf2frag_manual_seek_arm_ready \"alias tf2frag_manual_ready tf2frag_manual_ready_do\""
         ));
+    }
+
+    #[test]
+    fn preview_long_pov_seek_is_capped_and_settles_between_commands() {
+        let target = 322_876;
+        for step in [15_000, 5_000, 1_000] {
+            let schedule = preview_seek_schedule(target, Some(step));
+            let mut previous = 0;
+            for (at, destination) in &schedule {
+                assert_eq!(*at, previous + PREVIEW_SEEK_SETTLE_TICKS);
+                assert!(*destination > *at && *destination - *at <= step);
+                assert!(*destination <= target);
+                previous = *destination;
+            }
+            assert!(target - previous <= PREVIEW_SEEK_SETTLE_TICKS);
+        }
+        let schedule = preview_seek_schedule(target, Some(15_000));
+        assert_eq!(schedule.len(), 22);
+        assert_eq!(schedule.last().unwrap().1, target);
+        let vdm = preview_vdm_text(&Candidate::default(), target, Some(15_000));
+        assert!(vdm.contains("demo_timescale 1"));
+        assert!(vdm.contains("demo_gototick 322876"));
+        assert!(vdm.contains("starttick \"322877\""));
+        assert!(!vdm.contains("SkipAhead"));
+        assert!(!vdm.contains("demo_pause"));
+        assert!(!vdm.contains("spec_player"));
+    }
+
+    #[test]
+    fn preview_short_and_sequential_fallback_have_no_seek() {
+        for tick in [0, 1, 67] {
+            assert!(preview_seek_schedule(tick, Some(15_000)).is_empty());
+        }
+        let vdm = preview_vdm_text(&Candidate::default(), 322_876, None);
+        assert!(!vdm.contains("demo_gototick"));
+        assert!(vdm.contains("demo_timescale 1"));
+        assert!(vdm.contains("TF2TK_PREVIEW_READY 322876"));
+        assert_eq!(preview_seek_schedule(15_001, Some(15_000)), vec![(67, 15_000)]);
+    }
+
+    #[test]
+    fn preview_retries_only_abnormal_pre_destination_exits_and_is_bounded() {
+        assert!(preview_should_retry(0, true, true, false));
+        assert!(preview_should_retry(1, true, true, false));
+        assert!(preview_should_retry(2, true, true, false));
+        assert!(!preview_should_retry(3, true, true, false));
+        assert!(!preview_should_retry(0, false, true, false));
+        assert!(!preview_should_retry(0, true, false, false));
+        assert!(!preview_should_retry(0, true, true, true));
     }
 
     #[test]
